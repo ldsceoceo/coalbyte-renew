@@ -12,7 +12,7 @@ permissions:
 jobs:
   renew-coalbyte:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -26,9 +26,12 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: 安装依赖
+      - name: 安装系统依赖和 Python 依赖
         run: |
-          pip install curl_cffi
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          pip install patchright curl_cffi
+          python -m patchright install --with-deps chrome
 
       - name: 设置 sing-box 代理
         continue-on-error: true
@@ -44,7 +47,7 @@ jobs:
           RENEW_INTERVAL_HOURS: ${{ vars.RENEW_INTERVAL_HOURS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python -u app.py
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u app.py
 
       - name: 更新时间戳
         if: always()

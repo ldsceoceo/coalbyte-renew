@@ -12,7 +12,7 @@
 | `TG_CHAT_ID` | ⭕ | Telegram Chat ID | |
 | `NODE_LINK` | ⭕ | 代理分享链接，走 sing-box；不配则直连 | `vless://...` |
 
-`RENEW_INTERVAL_HOURS` 可在 `Settings → Variables` 配置，默认 `84`（84 小时 ≈ 3.5 天，未到窗口静默跳过、不通知）。
+`RENEW_INTERVAL_HOURS` 可在 `Settings → Variables` 配置，默认 `84`（距上次续期不足 84h 且距到期大于 24h 则静默跳过、不启浏览器、不通知）。到期时由 headful Chrome 过 Cloudflare Turnstile 后续期。
 
 ## 免责声明
 

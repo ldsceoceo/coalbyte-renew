@@ -1,31 +1,48 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CoalByte 免费服务器自动续期（5 天一续）—— 纯 HTTP，免浏览器免过盾。
+"""CoalByte 免费服务器自动续期（5 天一续）—— GET 预检 + 浏览器过 Turnstile 续期。
 
 基座：eooce/Auto-Renew-HidenCloud（代理/TG/time.txt/三态 exit 码）
-HTTP 客户端：curl_cffi impersonate="chrome"（同 eooce/Auto-Renew-MWS，避免 CI 上 CF 按 TLS 指纹拦裸 requests）
 
-录制结论（agentscribe bundle 2026-11-26, session 46d8e6b4）：
+录制结论（AS 录制 2026-11-29 + 2026-11-26 bundle 46d8e6b4）：
   GET  /api/pelican/server?id=<serverId>&email=<email>
        -> server.renewal{expiresAt,remainingSeconds,canRenew,exempt}
-       实测该 GET 自带续期副作用，expiresAt 恒等于请求时刻 + 5 天，无法据此判断是否该续。
-  POST /api/pelican/renew  {"serverId","email","serverType"}
+       站点升级后该 GET 已无续期副作用，返回真实到期时间，可安全用于窗口预检。
+  POST /api/pelican/renew  {"serverId","email","serverType","turnstileToken"}
        -> {success,expiresAt,renewalDays,message}
-两个接口均无 Authorization / Cookie（auth_classification: none）。
-因此用 renew_state.json 记录上次续期时间做窗口门控。
+       站点升级后 turnstileToken 必填，纯 HTTP 裸调用一律 403（"Automated renewals
+       via scripts are prohibited."），因此续期动作改由 headful 浏览器渲染 Turnstile
+       widget、拿到 token 后在页面内同源 fetch 完成。
+ 两个接口均无 Authorization / Cookie 依赖（auth_classification: none）。
+
+流程：
+  1) curl_cffi GET 预检：未到窗口 -> 静默跳过（不启动浏览器、不发 TG、退出 0）。
+  2) 到窗口时才启动一次 headful 浏览器，逐台渲染 Turnstile -> in-page POST 续期。
+  3) 成功写回 renew_state.json（workflow 自动提交），推 TG；失败退出 1。
 """
 
 import json
 import os
+import random
 import sys
 import time
 from datetime import datetime, timezone
 
-from curl_cffi import requests
+from curl_cffi import requests as cffi_requests
+try:
+    from patchright.sync_api import sync_playwright
+    USING_PATCHRIGHT = True
+except ImportError:
+    from playwright.sync_api import sync_playwright
+    USING_PATCHRIGHT = False
 
 BASE_URL = os.environ.get("COAL_BASE_URL") or "https://coalbyte.com"
 EMAIL = (os.environ.get("EMAIL") or "").strip()
-SERVER_IDS = [s.strip() for s in (os.environ.get("SERVER_IDS") or os.environ.get("SERVER_ID") or "").split(",") if s.strip()]
+SERVER_IDS = [
+    s.strip()
+    for s in (os.environ.get("SERVER_IDS") or os.environ.get("SERVER_ID") or "").split(",")
+    if s.strip()
+]
 RENEW_INTERVAL_HOURS = float(os.environ.get("RENEW_INTERVAL_HOURS") or "84")
 STATE_FILE = os.environ.get("STATE_FILE") or "renew_state.json"
 DRY_RUN = (os.environ.get("DRY_RUN") or "").lower() in ("1", "true", "yes")
@@ -34,13 +51,31 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID") or ""
 
 IS_PROXY = (os.environ.get("IS_PROXY") or "false").lower() == "true"
-PROXY_SERVER = os.environ.get("PROXY_SERVER") or "http://127.0.0.1:1081"
+PROXY_SERVER = os.environ.get("PROXY_SERVER") or "http://127.0.0.1:1080"
 
 PLATFORM = "CoalByte"
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+SITEKEY = "0x4AAAAAAGUbJl92hTccKCV2"
+TURNSTILE_API = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
+CF_IFRAME_SELECTOR = 'iframe[src*="challenges.cloudflare.com"]'
+
+if sys.platform == "win32":
+    DEFAULT_UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+else:
+    DEFAULT_UA = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    )
+
+STEALTH_JS = """
+// 注意：使用真实 Chrome（channel="chrome"）时不要覆盖 window.chrome，
+// 否则会丢失 app/csi/loadTimes 等真实特征，反而更容易被 Cloudflare 识别。
+try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+} catch (e) {}
+"""
 
 
 def log(message):
@@ -51,6 +86,35 @@ def build_proxies():
     if IS_PROXY:
         return {"http": PROXY_SERVER, "https": PROXY_SERVER}
     return None
+
+
+def open_browser(p):
+    """启动浏览器，返回 (browser, page)。优先 patchright（反检测内核），未安装则退回原生 playwright。"""
+    proxy_arg = {"server": PROXY_SERVER} if IS_PROXY else None
+    if USING_PATCHRIGHT:
+        browser = p.chromium.launch(
+            channel="chrome",
+            headless=False,
+            args=["--disable-infobars"],
+            proxy=proxy_arg,
+        )
+        ctx = browser.new_context(viewport=None, proxy=proxy_arg)
+        page = ctx.new_page()
+        return browser, page
+    log("⚠️ 未安装 patchright（建议 pip install patchright），退回原生 playwright，过 Cloudflare 能力较弱")
+    browser = p.chromium.launch(
+        channel="chrome",
+        headless=False,
+        args=["--no-sandbox", "--disable-blink-features=AutomationControlled", "--disable-infobars"],
+    )
+    ctx = browser.new_context(
+        viewport={"width": 1920, "height": 1080},
+        user_agent=DEFAULT_UA,
+        proxy=proxy_arg,
+    )
+    page = ctx.new_page()
+    page.add_init_script(STEALTH_JS)
+    return browser, page
 
 
 def now_cn():
@@ -70,7 +134,7 @@ def mask_email(email):
 
 def get_current_ip():
     try:
-        resp = requests.get(
+        resp = cffi_requests.get(
             "https://api.ip.sb/ip", timeout=15,
             impersonate="chrome", proxies=build_proxies(),
         )
@@ -97,10 +161,10 @@ def send_tg(status, old_due, new_due, current_ip=None):
         f"🕒 续期时间：{now_cn()}"
     )
     try:
-        resp = requests.post(
+        resp = cffi_requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
             json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
-            timeout=10, impersonate="chrome", proxies=build_proxies(),
+            timeout=15, impersonate="chrome", proxies=build_proxies(),
         )
         if resp.status_code == 200:
             log("✅ TG 通知发送成功")
@@ -135,6 +199,16 @@ def save_state(state):
         fh.write("\n")
 
 
+def hours_left(iso_text):
+    try:
+        dt = datetime.fromisoformat(iso_text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (dt - datetime.now(timezone.utc)).total_seconds() / 3600
+    except Exception:
+        return None
+
+
 def hours_since(iso_text):
     try:
         dt = datetime.fromisoformat(iso_text.replace("Z", "+00:00"))
@@ -145,25 +219,210 @@ def hours_since(iso_text):
         return None
 
 
-def renew_one(sess, sid):
-    url = f"{BASE_URL}/api/pelican/renew"
-    last_err = None
-    for attempt in range(1, 4):
+def precheck(sess, sid):
+    """GET 状态查询（已无续期副作用）。返回 (expires_at, remaining_seconds) 或 (None, None)。"""
+    url = f"{BASE_URL}/api/pelican/server"
+    try:
+        resp = sess.get(
+            url, params={"id": sid, "email": EMAIL},
+            headers={"Accept": "application/json", "Referer": f"{BASE_URL}/en/dashboard"},
+            timeout=60, impersonate="chrome",
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:120]}")
+        data = resp.json()
+        renewal = (data.get("server") or {}).get("renewal") or {}
+        return renewal.get("expiresAt"), renewal.get("remainingSeconds")
+    except Exception as exc:
+        log(f"[{sid}] 状态预检失败: {exc}")
+        return None, None
+
+
+def inject_turnstile(page):
+    page.evaluate(
+        """() => new Promise((resolve) => {
+            if (window.turnstile) return resolve(true);
+            const s = document.createElement('script');
+            s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+            s.onload = () => resolve(true);
+            s.onerror = () => resolve(false);
+            document.head.appendChild(s);
+        })"""
+    )
+
+
+def _get_turnstile_token(page):
+    """读取 Turnstile 验证通过后生成的响应 token，未通过时返回 None（照抄基座）。"""
+    try:
+        return page.evaluate(
+            """
+            () => {
+                try {
+                    if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
+                        let t = null;
+                        try { t = window.turnstile.getResponse(); } catch (e) {}
+                        if (t && t.length > 30) return t;
+                        for (let i = 0; i < 5; i++) {
+                            try { t = window.turnstile.getResponse(String(i)); } catch (e) { t = null; }
+                            if (t && t.length > 30) return t;
+                        }
+                    }
+                } catch (e) {}
+                const inputs = document.querySelectorAll(
+                    'input[name="cf-turnstile-response"], input[id$="_response"]'
+                );
+                for (const el of inputs) {
+                    if (el.value && el.value.length > 30) return el.value;
+                }
+                return null;
+            }
+            """
+        )
+    except Exception:
+        return None
+
+
+def _find_visible_cf_frames(page):
+    result = []
+    try:
+        for handle in page.query_selector_all(CF_IFRAME_SELECTOR):
+            try:
+                box = handle.bounding_box()
+                if box and box["width"] > 10 and box["height"] > 10:
+                    result.append(handle)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return result
+
+
+def _cf_checkbox_visible(page):
+    for frame in page.frames:
+        if "challenges.cloudflare.com" not in (frame.url or ""):
+            continue
         try:
-            resp = sess.post(
-                url,
-                json={"serverId": sid, "email": EMAIL, "serverType": "generic"},
-                timeout=60, impersonate="chrome",
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-            return resp.json()
-        except Exception as exc:
-            last_err = exc
-            if attempt < 3:
-                log(f"续期请求失败（第 {attempt} 次）：{exc}，3s 后重试")
-                time.sleep(3)
-    raise last_err
+            if frame.locator('input[type="checkbox"]:visible').count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _click_cf_checkbox(page, frame_el=None):
+    for frame in page.frames:
+        if "challenges.cloudflare.com" not in (frame.url or ""):
+            continue
+        try:
+            frame.locator('input[type="checkbox"]').first.click(timeout=2500)
+            return True
+        except Exception:
+            continue
+    if frame_el is None:
+        return False
+    try:
+        box = frame_el.bounding_box()
+        if not box:
+            return False
+        x = box["x"] + random.uniform(18, 34)
+        y = box["y"] + box["height"] / 2 + random.uniform(-4, 4)
+        page.mouse.move(x - random.uniform(30, 60), y + random.uniform(-8, 8))
+        time.sleep(random.uniform(0.15, 0.4))
+        page.mouse.move(x, y)
+        time.sleep(random.uniform(0.05, 0.2))
+        page.mouse.down()
+        time.sleep(random.uniform(0.04, 0.1))
+        page.mouse.up()
+        return True
+    except Exception:
+        return False
+
+
+def get_turnstile_token(page, timeout=90):
+    """渲染 Turnstile widget，按基座过盾逻辑等待/点击复选框直到拿到 token。"""
+    page.evaluate(
+        """(sitekey) => {
+            window.__tsToken = null;
+            const old = document.getElementById('renew-ts-widget');
+            if (old) old.remove();
+            const el = document.createElement('div');
+            el.id = 'renew-ts-widget';
+            el.style.cssText = 'position:fixed;left:20px;top:100px;z-index:99999;width:320px;height:80px;background:#fff';
+            document.body.appendChild(el);
+            window.turnstile.render(el, {
+                sitekey: sitekey, theme: 'dark', appearance: 'always',
+                callback: (t) => { window.__tsToken = t; }
+            });
+        }""",
+        SITEKEY,
+    )
+    start = time.time()
+    last_click = 0
+    clicks = 0
+    while time.time() - start < timeout:
+        token = window_token(page)
+        if token:
+            return token
+        frames = _find_visible_cf_frames(page)
+        if frames:
+            if clicks > 0 and time.time() - last_click > 4 and not _cf_checkbox_visible(page):
+                time.sleep(2)
+                if not _cf_checkbox_visible(page):
+                    token = window_token(page)
+                    if token:
+                        return token
+            if time.time() - last_click > 6 and _cf_checkbox_visible(page):
+                if _click_cf_checkbox(page, frames[-1]):
+                    clicks += 1
+                    last_click = time.time()
+                    time.sleep(random.uniform(3, 5))
+                    continue
+            if clicks == 0 and time.time() - start > 20 and time.time() - last_click > 6:
+                if _click_cf_checkbox(page, frames[-1]):
+                    clicks += 1
+                    last_click = time.time()
+                    time.sleep(random.uniform(3, 5))
+                    continue
+        time.sleep(1)
+    return window_token(page)
+
+
+def window_token(page):
+    token = _get_turnstile_token(page)
+    if token and len(token) > 30:
+        return token
+    try:
+        t = page.evaluate("() => window.__tsToken")
+        if t and len(t) > 30:
+            return t
+    except Exception:
+        pass
+    return None
+
+
+def renew_in_page(page, sid, token, old_due):
+    """同源 in-page POST，token 与请求同一 IP/会话。"""
+    res = page.evaluate(
+        """async ({sid, email, token}) => {
+            const r = await fetch('/api/pelican/renew', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    serverId: sid, email: email, serverType: 'generic', turnstileToken: token
+                })
+            });
+            let d = null;
+            try { d = await r.json(); } catch (e) {}
+            return {status: r.status, data: d};
+        }""",
+        {"sid": sid, "email": EMAIL, "token": token},
+    )
+    status = res.get("status")
+    data = res.get("data") or {}
+    if status and status >= 400 or not data.get("success"):
+        msg = data.get("error_en") or data.get("error") or data.get("message") or f"HTTP {status}"
+        raise RuntimeError(msg)
+    return data.get("expiresAt"), data.get("renewalDays")
 
 
 def main():
@@ -176,49 +435,69 @@ def main():
     state = load_state()
     servers = state["servers"]
 
-    due, skipped = [], []
+    sess = cffi_requests.Session(impersonate="chrome")
+    if IS_PROXY:
+        sess.proxies = build_proxies()
+        log(f"预检使用代理 {PROXY_SERVER}")
+
+    due = []
     for sid in SERVER_IDS:
-        record = servers.get(sid) or {}
-        elapsed = hours_since(record.get("last_renew_at")) if record.get("last_renew_at") else None
-        if elapsed is not None and elapsed < RENEW_INTERVAL_HOURS:
-            log(f"[{sid}] 距上次续期 {elapsed:.1f}h < {RENEW_INTERVAL_HOURS}h，本轮跳过")
-            skipped.append(sid)
+        old_due, remaining = precheck(sess, sid)
+        left_h = hours_left(old_due) if old_due else None
+        if left_h is not None:
+            log(f"[{sid}] 到期 {fmt_time(old_due)}，剩余 {left_h:.1f}h")
         else:
-            log(f"[{sid}] 上次续期 {record.get('last_renew_at') or '无记录'}，进入续期")
-            due.append(sid)
+            log(f"[{sid}] 未取到到期时间（remaining={remaining}），按状态文件门控")
+
+        record = servers.get(sid) or {}
+        last = record.get("last_renew_at")
+        since = hours_since(last) if last else None
+        if since is not None and since < RENEW_INTERVAL_HOURS and (left_h is None or left_h > 24):
+            log(f"[{sid}] 距上次续期 {since:.1f}h < {RENEW_INTERVAL_HOURS}h，本轮跳过")
+            continue
+        if left_h is not None and left_h <= 24:
+            log(f"[{sid}] 距到期仅 {left_h:.1f}h，强制进入续期")
+        else:
+            log(f"[{sid}] 上次续期 {last or '无记录'}，进入续期")
+        due.append((sid, old_due))
 
     if not due:
-        log("未到续期窗口，静默退出（不发请求、不发 TG）")
+        log("未到续期窗口，静默退出（不启动浏览器、不发 TG）")
         return 0
 
     if DRY_RUN:
-        log(f"DRY_RUN：将对 {due} 发起续期（不发 TG）")
+        log(f"DRY_RUN：将对 {[s for s, _ in due]} 发起续期（不启动浏览器、不发 TG）")
         return 0
 
-    sess = requests.Session(impersonate="chrome")
-    if IS_PROXY:
-        sess.proxies = build_proxies()
-        log(f"使用代理 {PROXY_SERVER}")
-
     results = []
-    for sid in due:
-        old_due = servers.get(sid, {}).get("expires_at")
-        try:
-            data = renew_one(sess, sid)
-            log(f"[{sid}] 响应: {json.dumps(data, ensure_ascii=False)[:300]}")
-            if not data.get("success"):
-                raise RuntimeError(data.get("message") or data.get("error") or "未知错误")
-            new_due = data.get("expiresAt")
-            servers[sid] = {
-                "last_renew_at": datetime.now(timezone.utc).isoformat(),
-                "expires_at": new_due,
-                "renewal_days": data.get("renewalDays"),
-            }
-            results.append(("ok", sid, old_due, new_due))
-            log(f"[{sid}] 续期成功，{data.get('renewalDays')} 天，到期 {new_due}")
-        except Exception as exc:
-            results.append(("fail", sid, old_due, str(exc)))
-            log(f"[{sid}] 续期失败: {exc}")
+    with sync_playwright() as p:
+        log(f"🚀 启动反检测内核浏览器（{'patchright' if USING_PATCHRIGHT else 'playwright'}）...")
+        if IS_PROXY:
+            log(f"浏览器使用代理 {PROXY_SERVER}")
+        browser, page = open_browser(p)
+        page.goto(f"{BASE_URL}/en/login", wait_until="domcontentloaded", timeout=60000)
+        inject_turnstile(page)
+
+        for sid, old_due in due:
+            token = get_turnstile_token(page)
+            if not token:
+                log(f"[{sid}] 未能在超时内取得 Turnstile token")
+                results.append(("fail", sid, old_due, "Turnstile token 获取失败"))
+                continue
+            log(f"[{sid}] Turnstile token 已取得（{len(token)} 字符）")
+            try:
+                new_due, days = renew_in_page(page, sid, token, old_due)
+                servers[sid] = {
+                    "last_renew_at": datetime.now(timezone.utc).isoformat(),
+                    "expires_at": new_due,
+                    "renewal_days": days,
+                }
+                results.append(("ok", sid, old_due, new_due))
+                log(f"[{sid}] 续期成功，{days} 天，到期 {fmt_time(new_due)}")
+            except Exception as exc:
+                results.append(("fail", sid, old_due, str(exc)))
+                log(f"[{sid}] 续期失败: {exc}")
+        browser.close()
 
     if any(r[0] == "ok" for r in results):
         try:
@@ -235,9 +514,9 @@ def main():
     else:
         status = "❌ 续期失败"
 
-    first_ok = ok[0] if ok else None
-    old_due = first_ok[2] if first_ok else (fail[0][2] if fail else "-")
-    new_due = first_ok[3] if first_ok else "-"
+    first = ok[0] if ok else (fail[0] if fail else None)
+    old_due = first[2] if first else "-"
+    new_due = first[3] if first else "-"
     send_tg(status, fmt_time(old_due), fmt_time(new_due))
 
     return 1 if fail else 0
