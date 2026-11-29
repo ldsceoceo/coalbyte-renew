@@ -21,6 +21,7 @@
   3) 成功写回 renew_state.json（workflow 自动提交），推 TG；失败退出 1。
 """
 
+import html
 import json
 import os
 import random
@@ -160,6 +161,7 @@ def send_tg(status, old_due, new_due, current_ip=None):
         f"🌐 续期使用IP: {current_ip}\n"
         f"🕒 续期时间：{now_cn()}"
     )
+    text = html.escape(text)
     try:
         resp = cffi_requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -238,17 +240,29 @@ def precheck(sess, sid):
         return None, None
 
 
-def inject_turnstile(page):
-    page.evaluate(
-        """() => new Promise((resolve) => {
-            if (window.turnstile) return resolve(true);
-            const s = document.createElement('script');
-            s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-            s.onload = () => resolve(true);
-            s.onerror = () => resolve(false);
-            document.head.appendChild(s);
-        })"""
-    )
+def inject_turnstile(page, retries=3):
+    """注入 Turnstile api.js，带超时与重试；返回是否成功加载 window.turnstile。"""
+    for attempt in range(1, retries + 1):
+        try:
+            ok = page.evaluate(
+                """() => new Promise((resolve) => {
+                    if (window.turnstile && typeof window.turnstile.render === 'function') return resolve(true);
+                    const s = document.createElement('script');
+                    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                    s.onload = () => resolve(true);
+                    s.onerror = () => resolve(false);
+                    document.head.appendChild(s);
+                    setTimeout(() => resolve(false), 15000);
+                })"""
+            )
+        except Exception as exc:
+            log(f"Turnstile 脚本注入异常（第 {attempt} 次）: {exc}")
+            ok = False
+        if ok:
+            return True
+        log(f"Turnstile 脚本加载失败（第 {attempt}/{retries} 次），3s 后重试")
+        page.wait_for_timeout(3000)
+    return False
 
 
 def _get_turnstile_token(page):
@@ -340,6 +354,10 @@ def _click_cf_checkbox(page, frame_el=None):
 
 def get_turnstile_token(page, timeout=90):
     """渲染 Turnstile widget，按基座过盾逻辑等待/点击复选框直到拿到 token。"""
+    if not page.evaluate("() => !!(window.turnstile && window.turnstile.render)"):
+        if not inject_turnstile(page):
+            log("Turnstile 脚本未就绪，无法渲染 widget")
+            return None
     page.evaluate(
         """(sitekey) => {
             window.__tsToken = null;
@@ -476,7 +494,11 @@ def main():
             log(f"浏览器使用代理 {PROXY_SERVER}")
         browser, page = open_browser(p)
         page.goto(f"{BASE_URL}/en/login", wait_until="domcontentloaded", timeout=60000)
-        inject_turnstile(page)
+        if not inject_turnstile(page):
+            log("Turnstile 脚本加载失败，无法渲染验证组件")
+            browser.close()
+            send_tg("❌ 续期失败：Turnstile 脚本加载失败", "-", "-")
+            return 1
 
         for sid, old_due in due:
             token = get_turnstile_token(page)
