@@ -491,15 +491,9 @@ def _turnstile_ready(page):
 
 
 def proxy_candidates():
-    """浏览器通道候选：http 形式优先（sing-box mixed 入站），再 socks5，最后直连。"""
     if not IS_PROXY:
         return [None]
-    cands = []
-    http_form = re.sub(r"^socks5h?://", "http://", PROXY_SERVER)
-    for c in (http_form, PROXY_SERVER, None):
-        if c not in cands:
-            cands.append(c)
-    return cands
+    return [PROXY_SERVER]
 
 
 def _wait_turnstile(page, timeout):
@@ -786,15 +780,42 @@ def login_with_password(page, retries=2):
     return False
 
 
-def _click_renew_button(page, timeout=45):
+def _clear_overlays(page):
     try:
-        page.mouse.wheel(0, 200)
-        page.wait_for_timeout(1500)
-    except Exception:
-        pass
+        res = page.evaluate(
+            """() => {
+                const btn = Array.from(document.querySelectorAll('button'))
+                    .find(x => (x.innerText || '').includes('Renew Server'));
+                if (!btn) return 'no-button';
+                btn.scrollIntoView({block: 'center'});
+                const r = btn.getBoundingClientRect();
+                const target = document.elementFromPoint(
+                    r.left + r.width / 2, r.top + r.height / 2
+                );
+                if (!target || target === btn || btn.contains(target)) return 'clear';
+                let node = target;
+                let removed = 0;
+                while (node && node !== document.body) {
+                    const cs = getComputedStyle(node);
+                    if (cs.position === 'fixed' || cs.position === 'sticky') {
+                        node.remove();
+                        removed += 1;
+                        break;
+                    }
+                    node = node.parentElement;
+                }
+                const name = (target.tagName || '?') + '.' + String(target.className || '').slice(0, 60);
+                return 'blocked:' + name + ' removed:' + removed;
+            }"""
+        )
+        log(f"overlay check: {res}")
+    except Exception as exc:
+        log(f"overlay check failed: {str(exc)[:100]}")
+
+
+def _click_renew_button(page, mode="normal", timeout=20):
     deadline = time.time() + timeout
     logged = False
-    last = None
     while time.time() < deadline:
         loc = page.locator('button:has-text("Renew Server")')
         try:
@@ -804,14 +825,18 @@ def _click_renew_button(page, timeout=45):
         if count:
             btn = loc.first
             if not logged:
+                _clear_overlays(page)
+                page.wait_for_timeout(800)
+            if not logged:
                 try:
                     log(
-                        "renew button: count=%s visible=%s enabled=%s aria=%s"
+                        "renew button: count=%s visible=%s enabled=%s aria=%s mode=%s"
                         % (
                             count,
                             btn.is_visible(),
                             btn.is_enabled(),
                             btn.get_attribute("aria-disabled"),
+                            mode,
                         )
                     )
                 except Exception:
@@ -821,28 +846,24 @@ def _click_renew_button(page, timeout=45):
                 btn.scroll_into_view_if_needed(timeout=3000)
             except Exception:
                 pass
-            for mode in ("normal", "force", "js"):
-                try:
-                    if mode == "normal":
-                        btn.click(timeout=6000)
-                    elif mode == "force":
-                        btn.click(timeout=6000, force=True)
-                    else:
-                        page.evaluate(
-                            """() => {
-                                const b = Array.from(document.querySelectorAll('button'))
-                                    .find(x => (x.innerText || '').includes('Renew Server'));
-                                if (b) b.click();
-                            }"""
-                        )
-                    log(f"Clicked Renew Server button ({mode})")
-                    return True
-                except Exception as exc:
-                    last = exc
-                    log(f"renew click {mode} failed: {str(exc)[:110]}")
+            try:
+                if mode == "normal":
+                    btn.click(timeout=4000)
+                elif mode == "js":
+                    page.evaluate(
+                        """() => {
+                            const b = Array.from(document.querySelectorAll('button'))
+                                .find(x => (x.innerText || '').includes('Renew Server'));
+                            if (b) b.click();
+                        }"""
+                    )
+                else:
+                    btn.click(timeout=4000, force=True)
+                log(f"Clicked Renew Server button ({mode})")
+                return True
+            except Exception as exc:
+                log(f"renew click {mode} failed: {str(exc)[:110]}")
         page.wait_for_timeout(1500)
-    if last is not None:
-        log(f"renew click gave up: {str(last)[:140]}")
     return False
 
 
@@ -923,16 +944,22 @@ def renew_via_ui(page, sid, old_due=None):
         return False, f"server page unreachable: {last_exc}"
     handle_cloudflare(page, timeout=120)
     page.wait_for_timeout(3000)
-    if not _click_renew_button(page):
-        _page_diag(page)
-        return False, "Renew Server button not found (session missing or button disabled)"
-    for other in list(page.context.pages):
-        if other is not page:
-            try:
-                other.close()
-            except Exception:
-                pass
-    if not _modal_ready(page, timeout=90):
+    modal_ok = False
+    for mode in ("normal", "js", "force"):
+        if not _click_renew_button(page, mode=mode):
+            continue
+        for other in list(page.context.pages):
+            if other is not page:
+                try:
+                    other.close()
+                except Exception:
+                    pass
+        if _modal_ready(page, timeout=40):
+            modal_ok = True
+            break
+        log(f"modal not shown after {mode} click, retrying")
+        page.wait_for_timeout(2000)
+    if not modal_ok:
         _page_diag(page)
         return False, "Renewal modal did not appear"
     deadline = time.time() + 120
