@@ -29,9 +29,9 @@ jobs:
       - name: 安装系统依赖和 Python 依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xdotool
-          pip install patchright requests
-          python -m patchright install --with-deps chrome
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
+          pip install seleniumbase requests
+          seleniumbase install chromedriver
 
       - name: 设置 sing-box 代理
         continue-on-error: true
@@ -42,21 +42,19 @@ jobs:
 
       - name: 运行续期脚本
         env:
-          EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-          COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          SERVER_IDS: ${{ secrets.SERVER_IDS }}
-          RENEW_INTERVAL_HOURS: ${{ vars.RENEW_INTERVAL_HOURS }}
+          COAL_EMAIL: ${{ secrets.COAL_EMAIL }}
+          COAL_PASSWORD: ${{ secrets.COAL_PASSWORD }}
+          COAL_SERVER_ID: ${{ secrets.COAL_SERVER_ID }}
+          COAL_SERVER_URL: ${{ vars.COAL_SERVER_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u app.py
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 -u renew.py
 
       - name: 上传调试截图
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: turnstile-screenshots
+          name: renew-screenshots
           path: "*.png"
           if-no-files-found: ignore
           retention-days: 7
@@ -68,7 +66,6 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
           git add time.txt
-          git add renew_state.json 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "No need to commit"
           else

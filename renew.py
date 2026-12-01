@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+CoalByte 免费服务器自动续期
+
+基座：eooce/katabump-renew（SeleniumBase uc 模式 + Cloudflare/Turnstile 过盾 + xdotool）
+差异：coalbyte 的续期入口是详情页 "Renew Server" → 弹窗内 Turnstile 人机验证
+      → "Confirm Renewal"；页面还有 "Platform Under Active Development" 公告弹窗需要先关掉。
+"""
+
+import os
+import time
+import subprocess
+import requests
+from seleniumbase import SB
+
+# 从环境变量获取账号密码和 TG 配置
+EMAIL        = (os.environ.get("COAL_EMAIL") or os.environ.get("EMAIL") or "").strip()
+PASSWORD     = (os.environ.get("COAL_PASSWORD") or os.environ.get("PASSWORD") or "").strip()
+TG_CHAT_ID   = (os.environ.get("TG_CHAT_ID") or "").strip()
+TG_BOT_TOKEN = (os.environ.get("TG_BOT_TOKEN") or "").strip()
+
+BASE_URL  = (os.environ.get("COAL_BASE_URL") or "https://coalbyte.com").rstrip("/")
+LOGIN_URL = f"{BASE_URL}/en/login"
+
+# 服务器详情页：优先 COAL_SERVER_URL，其次由 COAL_SERVER_ID 拼装
+SERVER_URL = (os.environ.get("COAL_SERVER_URL") or "").strip()
+if not SERVER_URL:
+    _sid = (os.environ.get("COAL_SERVER_ID") or os.environ.get("SERVER_IDS") or "").split(",")[0].strip()
+    SERVER_URL = (
+        f"{BASE_URL}/en/dashboard/server?id={_sid}&tab=console" if _sid
+        else f"{BASE_URL}/en/dashboard"
+    )
+
+
+#  Telegram 推送模块
+def send_tg_message(status_icon, status_text, time_left=""):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("ℹ️ 未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 Telegram 推送。")
+        return
+
+    local_time = time.gmtime(time.time() + 8 * 3600)
+    current_time_str = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+
+    if '@' in EMAIL:
+        name, domain = EMAIL.split('@', 1)
+        if len(name) > 4:
+            masked_email = f"{name[:2]}****{name[-2:]}@{domain}"
+        else:
+            masked_email = f"{name}@{domain}"
+    else:
+        masked_email = (EMAIL[:2] + '****') if EMAIL else "未知"
+
+    text = (
+        f"🪨 coalbyte 续期通知\n\n"
+        f"{status_icon} {status_text}\n"
+        f"👤 续期账户: {masked_email}\n"
+        f"⏱️ 续期时间: {current_time_str}"
+    )
+    if time_left:
+        text += f"\n📄 页面提示: {time_left}"
+
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TG_CHAT_ID, "text": text}
+
+    try:
+        r = requests.post(url, json=payload, timeout=10)
+        if r.status_code == 200:
+            print("📩 Telegram 通知发送成功！")
+        else:
+            print(f"⚠️ Telegram 通知发送失败: {r.text}")
+    except Exception as e:
+        print(f"⚠️ Telegram 通知发送异常: {e}")
+
+
+#  页面注入脚本
+_EXPAND_JS = """
+(function() {
+    var ts = document.querySelector('input[name="cf-turnstile-response"]');
+    if (!ts) return 'no-turnstile';
+    var el = ts;
+    for (var i = 0; i < 20; i++) {
+        el = el.parentElement;
+        if (!el) break;
+        var s = window.getComputedStyle(el);
+        if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
+            el.style.overflow = 'visible';
+        el.style.minWidth = 'max-content';
+    }
+    document.querySelectorAll('iframe').forEach(function(f){
+        if (f.src && f.src.includes('challenges.cloudflare.com')) {
+            f.style.width = '300px'; f.style.height = '65px';
+            f.style.minWidth = '300px';
+            f.style.visibility = 'visible'; f.style.opacity = '1';
+        }
+    });
+    return 'done';
+})()
+"""
+
+_EXISTS_JS = """
+(function(){
+    return document.querySelector('input[name="cf-turnstile-response"]') !== null;
+})()
+"""
+
+_SOLVED_JS = """
+(function(){
+    var i = document.querySelector('input[name="cf-turnstile-response"]');
+    return !!(i && i.value && i.value.length > 20);
+})()
+"""
+
+# 关掉 CoalByte 的 "Platform Under Active Development" 公告弹窗
+_DISMISS_NOTICE_JS = """
+(function(){
+    var buttons = document.querySelectorAll('button');
+    for (var i = 0; i < buttons.length; i++) {
+        var t = (buttons[i].innerText || '').trim().toUpperCase();
+        if (t === 'GOT IT, CONTINUE') { buttons[i].click(); return 'clicked'; }
+    }
+    var divs = document.querySelectorAll('div');
+    for (var j = 0; j < divs.length; j++) {
+        if ((divs[j].innerText || '').indexOf('Under Active Development') >= 0) {
+            var b = divs[j].querySelector('button');
+            if (b) { b.click(); return 'clicked-x'; }
+        }
+    }
+    return 'none';
+})()
+"""
+
+# 点击 Renew Server / Confirm Renewal 的通用弹药
+_CLICK_BY_TEXT_JS = """
+(function(label){
+    var btns = document.querySelectorAll('button,a');
+    for (var i = 0; i < btns.length; i++) {
+        var t = (btns[i].innerText || '').trim();
+        if (t === label) {
+            btns[i].scrollIntoView({block:'center'});
+            btns[i].click();
+            return 'clicked:' + label;
+        }
+    }
+    return 'notfound:' + label;
+})('%s')
+"""
+
+# 读取页面提示（Bootstrap alert / toast）
+_PAGE_MSG_JS = """
+(function(){
+    var out = [];
+    var sels = ['div.alert', '[role="alert"]', '.toast', '.swal2-html-container'];
+    for (var i = 0; i < sels.length; i++) {
+        var els = document.querySelectorAll(sels[i]);
+        for (var j = 0; j < els.length; j++) {
+            var t = (els[j].innerText || '').trim();
+            if (t) out.push(t);
+        }
+    }
+    return out.join(' | ').slice(0, 500);
+})()
+"""
+
+
+#  底层输入工具
+def js_fill_input(sb, selector: str, text: str):
+    safe_text = text.replace('\\', '\\\\').replace('"', '\\"')
+    sb.execute_script(f"""
+    (function(){{
+        var el = document.querySelector('{selector}');
+        if (!el) return;
+        var nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+        if (nativeInputValueSetter) {{
+            nativeInputValueSetter.call(el, "{safe_text}");
+        }} else {{
+            el.value = "{safe_text}";
+        }}
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }})()
+    """)
+
+
+def _activate_window():
+    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls], capture_output=True, text=True, timeout=3)
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]], timeout=3, stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                return
+        except Exception:
+            pass
+    try:
+        subprocess.run(["xdotool", "getactivewindow", "windowactivate"], timeout=3, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+#  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
+def handle_turnstile(sb) -> bool:
+    print("🔍 处理 Cloudflare Turnstile 验证...")
+    time.sleep(2)
+
+    if sb.execute_script(_SOLVED_JS):
+        print("✅ 已静默通过")
+        return True
+
+    for _ in range(3):
+        try: sb.execute_script(_EXPAND_JS)
+        except Exception: pass
+        time.sleep(0.5)
+
+    for attempt in range(6):
+        if sb.execute_script(_SOLVED_JS):
+            print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
+            return True
+
+        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
+        try:
+            _activate_window()
+            sb.uc_gui_click_captcha()
+        except Exception as e:
+            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+
+        for _ in range(16):
+            time.sleep(0.5)
+            if sb.execute_script(_SOLVED_JS):
+                print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
+                return True
+
+        print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
+
+    print("❌ Turnstile 6 次均失败")
+    return False
+
+
+#  账户登录
+def login(sb) -> bool:
+    print(f"🌐 打开登录页面: {LOGIN_URL}")
+    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
+    time.sleep(8)
+
+    print("⏳ 等待 Cloudflare 验证通过...")
+    cf_passed = False
+    for i in range(30):
+        page_src = (sb.get_page_source() or "").lower()
+        if 'type="email"' in page_src or "type='email'" in page_src:
+            cf_passed = True
+            print(f"✅ Cloudflare 验证已通过（{i+1}s）")
+            break
+        time.sleep(1)
+    if not cf_passed:
+        print("⚠️ Cloudflare 验证可能未通过，继续尝试...")
+
+    try:
+        sb.wait_for_element('input[type="email"]', timeout=15)
+    except Exception:
+        print("❌ 页面未加载出登录表单")
+        print(f"  当前 URL: {sb.get_current_url()}")
+        print(f"  当前标题: {sb.get_title() or ''}")
+        sb.save_screenshot("login_load_fail.png")
+        return False
+
+    try:
+        sb.execute_script(_DISMISS_NOTICE_JS)
+        time.sleep(1)
+    except Exception:
+        pass
+
+    print("📧 填写邮箱...")
+    js_fill_input(sb, 'input[type="email"]', EMAIL)
+    time.sleep(1)
+
+    print("🔑 填写密码...")
+    js_fill_input(sb, 'input[type="password"]', PASSWORD)
+    time.sleep(3)
+
+    print("⏳ 等待 Turnstile 验证框出现...")
+    ts_found = False
+    for i in range(10):
+        if sb.execute_script(_EXISTS_JS):
+            ts_found = True
+            print(f"✅ 检测到 Turnstile（{i+1}s）")
+            break
+        time.sleep(1)
+
+    if ts_found:
+        if not handle_turnstile(sb):
+            print("❌ 登录界面的 Turnstile 验证失败")
+            sb.save_screenshot("login_turnstile_fail.png")
+            return False
+    else:
+        print("ℹ️ 未检测到 Turnstile")
+
+    print("🖱️ 提交登录表单...")
+    try:
+        sb.execute_script("""
+            (function(){
+                var b = document.querySelector('button[type="submit"]')
+                     || document.querySelector('form button');
+                if (b) { b.click(); return; }
+            })()
+        """)
+    except Exception:
+        pass
+    try:
+        sb.press_keys('input[type="password"]', '\n')
+    except Exception:
+        pass
+
+    print("⏳ 等待登录跳转...")
+    for _ in range(15):
+        time.sleep(1)
+        cur_url = sb.get_current_url().split('?')[0].lower()
+        if "/dashboard" in cur_url and "/login" not in cur_url:
+            break
+
+    cur_url = sb.get_current_url().split('?')[0].lower()
+    if "/dashboard" in cur_url and "/login" not in cur_url:
+        print(f"✅ 登录成功！(URL: {sb.get_current_url()})")
+        return True
+
+    print(f"❌ 登录失败，页面未跳转到 dashboard。(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+    sb.save_screenshot("login_failed.png")
+    return False
+
+
+# ===== 自动续期流程 =====
+
+def _dismiss_notice(sb):
+    try:
+        res = sb.execute_script(_DISMISS_NOTICE_JS)
+        if res == "none":
+            print("ℹ️ 未发现公告弹窗")
+        else:
+            print("🪧 已关闭公告弹窗")
+            time.sleep(1.5)
+            sb.execute_script(_DISMISS_NOTICE_JS)
+    except Exception as e:
+        print(f"⚠️ 关闭公告弹窗失败: {e}")
+
+
+def _goto_server_page(sb) -> bool:
+    print(f"\n🖥️  打开服务器详情页: {SERVER_URL}")
+    sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
+    time.sleep(6)
+
+    for i in range(20):
+        src = (sb.get_page_source() or "").lower()
+        if "renew server" in src or "renewal" in src:
+            print(f"✅ 详情页已加载（{i+1}s）")
+            break
+        time.sleep(1)
+
+    cur_url = sb.get_current_url().lower()
+    if "/login" in cur_url:
+        print("❌ 会话失效，被踢回登录页")
+        sb.save_screenshot("server_page_login_redirect.png")
+        return False
+
+    _dismiss_notice(sb)
+    print(f"📄 当前页面: {sb.get_current_url()}")
+    return True
+
+
+def _open_renew_modal(sb) -> bool:
+    print("\n🔄 查找 Renew Server 按钮...")
+    deadline = time.time() + 30
+    clicked = False
+    while time.time() < deadline:
+        try:
+            btn = sb.find_element('button:contains("Renew Server")', timeout=3)
+        except Exception:
+            btn = None
+        if btn is not None:
+            try:
+                sb.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+                time.sleep(0.8)
+                btn.click()
+                clicked = True
+                print("🖱️ 已点击 Renew Server")
+                break
+            except Exception as e:
+                print(f"⚠️ 原生点击失败，改 JS 点击: {e}")
+                res = sb.execute_script(_CLICK_BY_TEXT_JS % "Renew Server")
+                if res.startswith("clicked"):
+                    clicked = True
+                    print("🖱️ 已用 JS 点击 Renew Server")
+                    break
+        # 文本兜底
+        res = sb.execute_script(_CLICK_BY_TEXT_JS % "Renew Server")
+        if res.startswith("clicked"):
+            clicked = True
+            print("🖱️ 已用 JS 点击 Renew Server（兜底）")
+            break
+        time.sleep(2)
+
+    if not clicked:
+        print("❌ 未找到 Renew Server 按钮")
+        sb.save_screenshot("renew_button_fail.png")
+        return False
+
+    print("⏳ 等待续期弹窗（HUMAN VERIFICATION / RENEWAL CONFIRMATION）...")
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        src = (sb.get_page_source() or "").upper()
+        if "HUMAN VERIFICATION" in src or "RENEWAL CONFIRMATION" in src or "CONFIRM RENEWAL" in src:
+            print("✅ 续期弹窗已弹出")
+            return True
+        time.sleep(1)
+
+    print("⚠️ 未检测到续期弹窗")
+    sb.save_screenshot("renew_modal_fail.png")
+    return False
+
+
+def _confirm_renewal(sb) -> bool:
+    print("\n🔐 处理弹窗内人机验证...")
+    time.sleep(2)
+    try:
+        sb.execute_script(_EXPAND_JS)
+    except Exception:
+        pass
+
+    verified = False
+    if sb.execute_script(_SOLVED_JS):
+        verified = True
+        print("✅ 弹窗内 Turnstile 已通过")
+    else:
+        verified = handle_turnstile(sb)
+
+    if not verified:
+        print("⚠️ 人机验证未明确通过，仍尝试点击 Confirm Renewal...")
+
+    print("🖱️ 点击 Confirm Renewal...")
+    deadline = time.time() + 45
+    while time.time() < deadline:
+        try:
+            btn = sb.find_element('button:contains("Confirm Renewal")', timeout=3)
+        except Exception:
+            btn = None
+        if btn is not None:
+            try:
+                if btn.get_attribute("disabled") is None and (btn.get_attribute("aria-disabled") or "").lower() != "true":
+                    btn.click()
+                    print("🖱️ 已点击 Confirm Renewal")
+                    time.sleep(8)
+                    return True
+            except Exception:
+                pass
+        res = sb.execute_script(_CLICK_BY_TEXT_JS % "Confirm Renewal")
+        if res.startswith("clicked"):
+            print("🖱️ 已用 JS 点击 Confirm Renewal")
+            time.sleep(8)
+            return True
+        time.sleep(1)
+
+    print("❌ 未找到可用的 Confirm Renewal 按钮")
+    sb.save_screenshot("confirm_renewal_fail.png")
+    return False
+
+
+def _check_renew_result(sb):
+    print("\n📋 检查续期结果...")
+    msg = ""
+    for _ in range(4):
+        try:
+            msg = sb.execute_script(_PAGE_MSG_JS) or ""
+        except Exception:
+            msg = ""
+        if msg:
+            break
+        time.sleep(2)
+
+    if msg:
+        low = msg.lower()
+        print(f"📩 页面提示: {msg}")
+        if any(kw in low for kw in ("renewed", "success", "extended", "已续期")):
+            send_tg_message("✅", "续期成功", msg)
+        elif any(kw in low for kw in ("can't renew", "cannot renew", "unable", "too early", "not yet")):
+            send_tg_message("⏳", "未到续期时间", msg)
+        elif any(kw in low for kw in ("fail", "error", "invalid", "验证失败")):
+            send_tg_message("❌", "续期失败", msg)
+        else:
+            send_tg_message("ℹ️", "续期操作已执行", msg)
+    else:
+        print("ℹ️ 未检测到明确提示框，可能续期操作未生效")
+        print(f"  当前 URL: {sb.get_current_url()}")
+        sb.save_screenshot("renew_result_unknown.png")
+        send_tg_message("ℹ️", "续期操作已执行", "未检测到明确提示")
+
+
+def renew_server(sb):
+    if not _goto_server_page(sb):
+        return
+
+    if not _open_renew_modal(sb):
+        send_tg_message("⚠️", "未找到续期入口", "Renew Server 按钮或弹窗未出现")
+        return
+
+    if not _confirm_renewal(sb):
+        send_tg_message("❌", "续期提交失败", "Confirm Renewal 未成功点击")
+        return
+
+    _check_renew_result(sb)
+
+
+#  脚本执行入口 (可选代理)
+def main():
+    print("#" * 25)
+    print("   coalbyte 自动登录续期")
+    print("#" * 25)
+
+    if not EMAIL or not PASSWORD:
+        print("❌ 缺少 COAL_EMAIL / COAL_PASSWORD，无法登录")
+        send_tg_message("❌", "登录失败", "缺少账号密码环境变量")
+        return
+
+    IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
+    proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1081"
+    sb_kwargs = {"uc": True, "headless": False}
+
+    if IS_PROXY:
+        print(f"🔗 挂载代理: {proxy_str}")
+        sb_kwargs["proxy"] = proxy_str
+    else:
+        print("🌐 未使用代理，直连访问")
+
+    print("🚀 启动浏览器...")
+    with SB(**sb_kwargs) as sb:
+        try:
+            sb.open("https://api.ip.sb/ip")
+            print(f"📍  当前出口IP: {sb.get_text('body')}")
+        except Exception:
+            pass
+
+        if login(sb):
+            renew_server(sb)
+        else:
+            print("\n❌ 登录失败，终止后续续期操作。")
+            send_tg_message("❌", "登录失败", "未知")
+
+
+if __name__ == "__main__":
+    main()
