@@ -24,9 +24,9 @@ CoalByte 免费服务器自动续期。骨架、过盾逻辑以 `eooce/Auto-Rene
 1. **API 预检**：`GET /api/pelican/server?id=&email=`，读取 `expiresAt` / `remainingSeconds`（无续期副作用）。
 2. **门控**：距上次续期不足 `RENEW_INTERVAL_HOURS` 且距到期 > 24h → 静默退出（不启浏览器、不发 TG）；`remaining <= 24h` 强制续期。
 3. **浏览器阶段**（ubuntu-24.04 + xvfb + patchright headful Chrome，代理不通自动直连）：
-   - 有 `COOKIE_VALUE`：先调 Supabase `/auth/v1/token?grant_type=refresh_token` 换会话，再注入 `localStorage['sb-<ref>-auth-token']` 免登录（轮换后的新 refresh_token 会尝试写回 Secret）；否则走 `EMAIL + PASSWORD` 登录（eooce 骨架：整页盾 → 填表 → 表单 Turnstile → 提交 → 等离开 `/en/login`）。
+   - 走 `EMAIL + PASSWORD` 登录（eooce 骨架：整页盾 → 填表 → 提交 → 等离开 `/en/login`；登录页无 Turnstile）。
    - 打开 `/en/dashboard/server?id=<sid>&tab=overview` → 点 `Renew Server (5 Days)`。
-   - `RENEWAL CONFIRMATION` 弹窗内：`solve_modal_turnstile()` 用真实鼠标点 `challenges.cloudflare.com` iframe 里的复选框（含坐标兜底），直到取到 token / 复选框消失。
+   - `RENEWAL CONFIRMATION` 弹窗内：按 Bothosting 参考实现，`_ts_coords()` 定位 Turnstile 控件（含 shadow root），换算成屏幕坐标后用 `xdotool` 做 OS 级真实点击（每 10-13s 一次，轮询 token 至 150s）；点击前用 `_unblock_point()` 移除挡住该坐标的隐形广告层。
    - 点 `Confirm Renewal`（先判 `disabled`）。
    - **验收只看到期时间差**：`api_precheck` 的 `expiresAt` 变化才算成功。
 4. 未配置账密 / session 时退回匿名模式：注入 Turnstile widget 取 token 后 in-page `POST /api/pelican/renew`。

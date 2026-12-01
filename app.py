@@ -368,53 +368,8 @@ def handle_cloudflare(page, timeout=240):
     return False
 
 
-def solve_modal_turnstile(page, timeout=90):
-    log("🛡️ 开始处理 Turnstile 验证...")
-    start = time.time()
-    last_click = 0
-    clicks = 0
-    no_frame_seconds = 0
-    while time.time() - start < timeout:
-        # 1) token 已生成 → 验证通过
-        if _get_turnstile_token(page):
-            log("✅ Turnstile 验证通过！")
-            return True
-        frames = _find_visible_cf_frames(page)
-        if not frames:
-            # 弹窗里还没有 Turnstile（可能没加载出来），等 20 秒后视为无需验证
-            no_frame_seconds += 1
-            if no_frame_seconds >= 20 and clicks == 0:
-                log("ℹ️ 未检测到 Turnstile 验证框，无需验证。")
-                return True
-            time.sleep(1)
-            continue
-        no_frame_seconds = 0
-        # 2) 已点击过且框内复选框消失（变成对勾）→ 视为通过（token 字段名可能被站点自定义时兜底）
-        if clicks > 0 and time.time() - last_click > 4 and not _cf_checkbox_visible(page):
-            time.sleep(2)
-            if not _cf_checkbox_visible(page):
-                log("✅ Turnstile 复选框已消失，视为验证通过！")
-                return True
-        # 3) 存在可见验证框时，每隔几秒重试点击
-        if time.time() - last_click > 6 and _cf_checkbox_visible(page):
-            log(f"🖱️ 点击 Turnstile 复选框（第 {clicks + 1} 次）...")
-            if _click_cf_checkbox(page, frames[-1]):
-                clicks += 1
-                last_click = time.time()
-                time.sleep(random.uniform(3, 5))
-                continue
-        if clicks == 0 and time.time() - start > 20 and time.time() - last_click > 6:
-            if _click_cf_checkbox(page, frames[-1]):
-                clicks += 1
-                last_click = time.time()
-                time.sleep(random.uniform(3, 5))
-                continue
-        time.sleep(1)
-    if _get_turnstile_token(page):
-        log("✅ Turnstile 验证通过！")
-        return True
-    log("❌ Turnstile 验证超时。")
-    return False
+
+
 
 
 def open_browser(p, proxy_server=None):
@@ -751,11 +706,6 @@ def login_with_password(page, retries=2):
             pwd_input.fill(PASSWORD, timeout=10000)
             page.wait_for_timeout(800)
             try:
-                solve_modal_turnstile(page, timeout=90)
-            except Exception:
-                pass
-            page.wait_for_timeout(2000)
-            try:
                 page.click('button[type="submit"]', timeout=10000)
             except Exception:
                 page.locator(
@@ -979,43 +929,106 @@ def _unblock_point(page, x, y, tries=6):
     return False
 
 
-def _blind_click_turnstile(page):
-    """Single silent CDP click on the modal Turnstile checkbox (no DOM storm)."""
-    try:
-        handles = page.query_selector_all(CF_IFRAME_SELECTOR)
-    except Exception as exc:
-        log(f"blind click: iframe query failed: {exc}")
-        return False
-    box = None
-    for handle in handles:
+
+
+
+
+def _ts_coords(page):
+    return page.evaluate(
+        """() => {
+            function findWidget(root) {
+                const els = root.querySelectorAll(
+                    'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 50 && r.height > 20) return el;
+                }
+                for (const el of root.querySelectorAll('*')) {
+                    if (el.shadowRoot) {
+                        const f = findWidget(el.shadowRoot);
+                        if (f) return f;
+                    }
+                }
+                return null;
+            }
+            const hit = findWidget(document);
+            if (!hit) return null;
+            const r = hit.getBoundingClientRect();
+            return {cx: Math.round(r.x + 30), cy: Math.round(r.y + r.height / 2)};
+        }"""
+    )
+
+
+def _activate_window():
+    if os.name == "nt":
+        return
+    for cls in ("chrome", "chromium", "Chrome", "Chromium", "google-chrome"):
         try:
-            b = handle.bounding_box()
+            res = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--class", cls],
+                capture_output=True, text=True, timeout=3,
+            )
+            wids = [w for w in (res.stdout or "").strip().splitlines() if w.strip()]
+            if wids:
+                subprocess.run(
+                    ["xdotool", "windowactivate", "--sync", wids[0]],
+                    timeout=3, stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.2)
+                return
         except Exception:
-            b = None
-        if b and b["width"] > 10 and b["height"] > 10:
-            box = b
-    if not box:
-        log("blind click: no visible turnstile iframe")
+            pass
+
+
+def _screen_click(page, cx, cy):
+    metrics = page.evaluate(
+        "() => ({sx: window.screenX || 0, sy: window.screenY || 0,"
+        " oh: window.outerHeight || 0, ih: window.innerHeight || 0})"
+    )
+    ax = cx + int(metrics.get("sx") or 0)
+    ay = cy + int(metrics.get("sy") or 0) + (int(metrics.get("oh") or 0) - int(metrics.get("ih") or 0))
+    if os.name == "nt":
+        log("xdotool unavailable on windows")
         return False
-    x = box["x"] + 28
-    y = box["y"] + box["height"] / 2
-    _unblock_point(page, x, y)
+    _activate_window()
     try:
-        cdp = page.context.new_cdp_session(page)
-        cdp.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
-        )
-        time.sleep(0.12)
-        cdp.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
-        )
-        log(f"blind click at ({x:.0f},{y:.0f})")
+        subprocess.run(["xdotool", "mousemove", "--sync", str(ax), str(ay)],
+                       timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=3, stderr=subprocess.DEVNULL)
+        log(f"xdotool click at ({ax},{ay})")
+        return True
     except Exception as exc:
-        log(f"blind click failed: {exc}")
+        log(f"xdotool click failed: {exc}")
         return False
-    return True
+
+
+def solve_turnstile_os(page, timeout=150, first_wait=8):
+    if _get_turnstile_token(page):
+        return True
+    deadline = time.time() + timeout
+    next_click = time.time() + first_wait
+    clicks = 0
+    while time.time() < deadline:
+        if _get_turnstile_token(page):
+            log("Turnstile token ready")
+            return True
+        if time.time() >= next_click:
+            clicks += 1
+            coords = None
+            try:
+                coords = _ts_coords(page)
+            except Exception as exc:
+                log(f"turnstile coords error: {exc}")
+            if coords:
+                _unblock_point(page, coords["cx"], coords["cy"])
+                _screen_click(page, coords["cx"], coords["cy"])
+                log(f"clicked turnstile ({clicks})")
+            else:
+                log(f"turnstile coords not found ({clicks})")
+            next_click = time.time() + 10 + random.uniform(0, 3)
+        time.sleep(2)
+    return bool(_get_turnstile_token(page))
 
 
 def renew_via_ui(page, sid, old_due=None):
@@ -1054,27 +1067,18 @@ def renew_via_ui(page, sid, old_due=None):
         _page_diag(page)
         return False, "Renewal modal did not appear"
     page.wait_for_timeout(3000)
+    for _ in range(10):
+        try:
+            if page.query_selector(CF_IFRAME_SELECTOR):
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(2000)
     _close_extra_pages(page)
-    if _blind_click_turnstile(page):
-        _close_extra_pages(page)
-        time.sleep(15)
-        if _get_turnstile_token(page):
-            log("Turnstile token ready after blind click")
-        else:
-            log("blind click yielded no token, falling back to eooce solver")
-            solve_modal_turnstile(page, timeout=90)
-    else:
-        solve_modal_turnstile(page, timeout=120)
-    if not _get_turnstile_token(page) and not _modal_verified(page):
-        log(f"turnstile still pending ({_ts_debug(page)})")
-    confirmed = False
-    for attempt in range(1, 4):
-        if _click_confirm_renewal(page, timeout=25):
-            confirmed = True
-            break
-        log(f"Confirm Renewal still disabled, re-running turnstile solver ({attempt}/3)")
-        solve_modal_turnstile(page, timeout=60)
-    if not confirmed:
+    if not solve_turnstile_os(page, timeout=150):
+        log(f"turnstile not passed ({_ts_debug(page)})")
+    _close_extra_pages(page)
+    if not _click_confirm_renewal(page):
         return False, "Confirm Renewal stayed disabled"
     for _ in range(20):
         page.wait_for_timeout(3000)
@@ -1103,7 +1107,7 @@ def renew_service(page, sid, old_due=None):
         if not render_turnstile_widget(page):
             return False, "Turnstile 组件渲染失败"
 
-        if not solve_modal_turnstile(page, timeout=150):
+        if not solve_turnstile_os(page, timeout=150):
             return False, f"Turnstile 验证超时（{_ts_debug(page)}）"
 
         token = _wait_token(page, 20)
@@ -1111,7 +1115,7 @@ def renew_service(page, sid, old_due=None):
             if not token:
                 log(f"⚠️ 未读取到 token，重新渲染并再做一次验证（{_ts_debug(page)}）")
                 render_turnstile_widget(page)
-                solve_modal_turnstile(page, timeout=90)
+                solve_turnstile_os(page, timeout=90)
                 token = _wait_token(page, 20)
             if not token:
                 return False, f"Turnstile token 读取失败（{_ts_debug(page)}）"
@@ -1131,7 +1135,7 @@ def renew_service(page, sid, old_due=None):
             if attempt < 2:
                 time.sleep(3)
                 render_turnstile_widget(page)
-                solve_modal_turnstile(page, timeout=90)
+                solve_turnstile_os(page, timeout=90)
         return False, msg
     except Exception as e:
         log(f"❌ 续期异常: {e}")
