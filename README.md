@@ -9,9 +9,10 @@ CoalByte 免费服务器自动续期。骨架、过盾逻辑以 `eooce/Auto-Rene
 | 名称 | 必填 | 说明 | 示例 |
 | --- | --- | --- | --- |
 | `EMAIL` | ✅ | 登录邮箱 | `lds924494@gmail.com` |
-| `PASSWORD` | ✅ | 登录密码（Supabase 邮箱账号） | — |
+| `PASSWORD` | ⭕ | 登录密码（Supabase 邮箱账号）；未配 `COOKIE_VALUE` 时必填 | — |
 | `SERVER_IDS` | ✅ | 服务器 identifier，页面 URL `?id=` 的值；多个用英文逗号分隔 | `d87e701c` |
-| `COAL_SUPABASE_SESSION` | ⭕ | Supabase 会话 JSON（`access_token` / `refresh_token`），配置后免登录，优先于账密 | `{"access_token":"...","refresh_token":"..."}` |
+| `COOKIE_VALUE` | ⭕ | Supabase refresh_token（12 字符），配置后免登录，优先于账密 | `yeofyppgymdi` |
+| `GH_TOKEN` | ⭕ | classic PAT（`repo`+`workflow`），用于把轮换后的 refresh_token 写回 `COOKIE_VALUE` | |
 | `TG_BOT_TOKEN` | ⭕ | Telegram Bot Token | |
 | `TG_CHAT_ID` | ⭕ | Telegram Chat ID | |
 | `NODE_LINK` | ⭕ | 代理分享链接，走 sing-box；不配或节点不通则直连 | `vless://...` |
@@ -23,7 +24,7 @@ CoalByte 免费服务器自动续期。骨架、过盾逻辑以 `eooce/Auto-Rene
 1. **API 预检**：`GET /api/pelican/server?id=&email=`，读取 `expiresAt` / `remainingSeconds`（无续期副作用）。
 2. **门控**：距上次续期不足 `RENEW_INTERVAL_HOURS` 且距到期 > 24h → 静默退出（不启浏览器、不发 TG）；`remaining <= 24h` 强制续期。
 3. **浏览器阶段**（ubuntu-24.04 + xvfb + patchright headful Chrome，代理不通自动直连）：
-   - 有 `COAL_SUPABASE_SESSION`：注入 `localStorage['sb-<ref>-auth-token']` 免登录，否则走 `EMAIL + PASSWORD` 登录（eooce 骨架：整页盾 → 填表 → 表单 Turnstile → 提交 → 等离开 `/en/login`）。
+   - 有 `COOKIE_VALUE`：先调 Supabase `/auth/v1/token?grant_type=refresh_token` 换会话，再注入 `localStorage['sb-<ref>-auth-token']` 免登录（轮换后的新 refresh_token 会尝试写回 Secret）；否则走 `EMAIL + PASSWORD` 登录（eooce 骨架：整页盾 → 填表 → 表单 Turnstile → 提交 → 等离开 `/en/login`）。
    - 打开 `/en/dashboard/server?id=<sid>&tab=overview` → 点 `Renew Server (5 Days)`。
    - `RENEWAL CONFIRMATION` 弹窗内：`solve_modal_turnstile()` 用真实鼠标点 `challenges.cloudflare.com` iframe 里的复选框（含坐标兜底），直到取到 token / 复选框消失。
    - 点 `Confirm Renewal`（先判 `disabled`）。

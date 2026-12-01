@@ -44,7 +44,8 @@ jobs:
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
-          COAL_SUPABASE_SESSION: ${{ secrets.COAL_SUPABASE_SESSION }}
+          COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
           SERVER_IDS: ${{ secrets.SERVER_IDS }}
           RENEW_INTERVAL_HOURS: ${{ vars.RENEW_INTERVAL_HOURS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}

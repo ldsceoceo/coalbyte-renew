@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 
@@ -47,7 +48,10 @@ SITEKEY = os.environ.get("TURNSTILE_SITEKEY") or "0x4AAAAAAGUbJl92hTccKCV2"
 PLATFORM = "CoalByte"
 
 SUPABASE_REF = os.environ.get("COAL_SUPABASE_REF") or "qkizsksiasriyrifkimk"
-COAL_SUPABASE_SESSION = os.environ.get("COAL_SUPABASE_SESSION") or ""
+COOKIE_VALUE = (os.environ.get("COOKIE_VALUE") or "").strip()
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY") or (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFraXpza3NpYXNyaXlyaWZraW1rIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc1MDM3NjEsImV4cCI6MjEwMzA3OTc2MX0.hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc"
+)
 SERVER_PAGE = f"{BASE_URL}/en/dashboard/server?id={{sid}}&tab=overview"
 LOGGED_IN = False
 
@@ -417,22 +421,76 @@ def solve_modal_turnstile(page, timeout=90):
     return False
 
 
+def _supabase_refresh(refresh_token, timeout=25):
+    """Exchange a refresh_token for a fresh Supabase session."""
+    try:
+        resp = requests.post(
+            f"https://{SUPABASE_REF}.supabase.co/auth/v1/token",
+            params={"grant_type": "refresh_token"},
+            headers={
+                "apikey": SUPABASE_ANON_KEY,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json={"refresh_token": refresh_token},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            log(f"Supabase refresh failed: HTTP {resp.status_code} {resp.text[:120]}")
+            return None
+        data = resp.json() or {}
+        if not data.get("access_token"):
+            return None
+        return data
+    except Exception as exc:
+        log(f"Supabase refresh error: {exc}")
+        return None
+
+
+def _persist_refresh_token(old_token, new_token):
+    """Write the rotated refresh_token back to the COOKIE_VALUE secret when a PAT is available."""
+    if not new_token or new_token == old_token:
+        return
+    pat = os.environ.get("GH_TOKEN") or ""
+    repo = os.environ.get("GITHUB_REPOSITORY") or ""
+    if not pat or not repo:
+        log("refresh_token rotated but GH_TOKEN/GITHUB_REPOSITORY missing, secret not updated")
+        return
+    try:
+        res = subprocess.run(
+            ["gh", "secret", "set", "COOKIE_VALUE", "--body", new_token, "--repo", repo],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "GH_TOKEN": pat},
+        )
+        if res.returncode == 0:
+            log("refresh_token rotated and written back to COOKIE_VALUE")
+        else:
+            log(f"refresh_token write back failed: {(res.stderr or '').strip()[:160]}")
+    except Exception as exc:
+        log(f"refresh_token write back error: {exc}")
+
+
 def apply_supabase_session(ctx):
     """Inject Supabase session into localStorage so the dashboard loads signed in."""
-    if not COAL_SUPABASE_SESSION:
+    global COOKIE_VALUE
+    if not COOKIE_VALUE:
         return False
-    try:
-        payload = json.loads(COAL_SUPABASE_SESSION)
-    except Exception as exc:
-        log(f"COAL_SUPABASE_SESSION is not valid JSON: {exc}")
+    session = _supabase_refresh(COOKIE_VALUE)
+    if not session:
+        log("COOKIE_VALUE refresh failed, session not injected")
         return False
+    _persist_refresh_token(COOKIE_VALUE, session.get("refresh_token"))
+    if session.get("refresh_token"):
+        COOKIE_VALUE = session["refresh_token"]
     key = f"sb-{SUPABASE_REF}-auth-token"
     script = (
         "(() => { try { localStorage.setItem(%s, %s); } catch (e) {} })()"
-        % (json.dumps(key), json.dumps(json.dumps(payload)))
+        % (json.dumps(key), json.dumps(json.dumps(session)))
     )
     ctx.add_init_script(script)
-    log("Supabase session injected")
+    log("Supabase session injected from COOKIE_VALUE")
     return True
 
 
@@ -447,7 +505,6 @@ def open_browser(p, proxy_server=None):
             proxy=proxy_arg,
         )
         ctx = browser.new_context(viewport=None, proxy=proxy_arg, bypass_csp=True)
-        apply_supabase_session(ctx)
         page = ctx.new_page()
         return browser, page
     log("⚠️ 未安装 patchright（建议 pip install patchright），退回原生 playwright，过 Cloudflare 能力较弱")
@@ -900,7 +957,7 @@ def renew_via_ui(page, sid, old_due=None):
 def renew_service(page, sid, old_due=None):
     """完成 Turnstile 验证并提交续期，返回 (是否成功, 数据或错误信息)"""
     msg = "未知错误"
-    if COAL_SUPABASE_SESSION or LOGGED_IN:
+    if LOGGED_IN:
         try:
             ok, detail = renew_via_ui(page, sid, old_due)
             if ok:
@@ -1021,9 +1078,10 @@ def run_renewals(p, proxy, due, servers):
         browser, page = open_browser(p, proxy)
         attach_net_log(page)
         global LOGGED_IN
-        LOGGED_IN = bool(COAL_SUPABASE_SESSION)
-        if COAL_SUPABASE_SESSION:
-            log(f"✅ 通道 {label} 已就绪（session 模式，走弹窗点击续期）")
+        LOGGED_IN = False
+        if COOKIE_VALUE and apply_supabase_session(page.context):
+            LOGGED_IN = True
+            log(f"✅ 通道 {label} 已就绪（COOKIE_VALUE 会话已注入，走弹窗点击续期）")
         elif PASSWORD:
             if not login_with_password(page):
                 log(f"⚠️ 通道 {label} 账号密码登录失败，切换下一个通道")
@@ -1070,7 +1128,7 @@ def main():
     log(
         f"🔍 凭证检测: EMAIL={'已配置' if EMAIL else '未配置'}, "
         f"PASSWORD={'已配置' if PASSWORD else '未配置'}, "
-        f"SESSION={'已配置' if COAL_SUPABASE_SESSION else '未配置'}, "
+        f"COOKIE_VALUE={'已配置' if COOKIE_VALUE else '未配置'}, "
         f"SERVER_IDS={','.join(SERVER_IDS) or '未配置'}, 间隔={RENEW_INTERVAL_HOURS}h"
     )
     if not EMAIL or not SERVER_IDS:
