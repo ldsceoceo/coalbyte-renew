@@ -30,7 +30,7 @@ SERVER_URL = (os.environ.get("COAL_SERVER_URL") or "").strip()
 if not SERVER_URL:
     _sid = (os.environ.get("COAL_SERVER_ID") or os.environ.get("SERVER_IDS") or "").split(",")[0].strip()
     SERVER_URL = (
-        f"{BASE_URL}/en/dashboard/server?id={_sid}&tab=console" if _sid
+        f"{BASE_URL}/en/dashboard/server?id={_sid}" if _sid
         else f"{BASE_URL}/en/dashboard"
     )
 
@@ -451,7 +451,8 @@ _PURGE_ADS_JS = """
         var cs = getComputedStyle(el);
         if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
         if (keep.test(el.innerText || '')) continue;
-        if (el.querySelector('main')) continue;
+        if (el.querySelector('main') || el.querySelector('button')) continue;
+        if (el.id === '__next' || el.id === '__next-root') continue;
         ads.push(el);
     }
 
@@ -486,6 +487,7 @@ _POINT_CHECK_JS = """
         if (t && t.indexOf(label) >= 0) { b = btns[i]; break; }
     }
     if (!b) return {ok: false, reason: 'button-not-found'};
+    try { b.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
     var r = b.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return {ok: false, reason: 'zero-size'};
     var x = Math.round(r.left + r.width / 2);
@@ -534,9 +536,70 @@ _REMOVE_BLOCKER_JS = """
 })"""
 
 
+_SWITCH_OVERVIEW_JS = """
+(function(){
+    var labels = ['overview', 'general', 'summary'];
+    var nodes = document.querySelectorAll('a,button,[role="tab"]');
+    for (var i = 0; i < nodes.length; i++) {
+        var t = (nodes[i].innerText || '').trim().toLowerCase();
+        if (!t || t.length > 24) continue;
+        for (var j = 0; j < labels.length; j++) {
+            if (t.indexOf(labels[j]) >= 0) {
+                nodes[i].scrollIntoView({block: 'center'});
+                nodes[i].click();
+                return 'clicked:' + t;
+            }
+        }
+    }
+    return 'no-tab';
+})()
+"""
+
+
+def _switch_to_overview(sb) -> str:
+    try:
+        res = sb.execute_script(_SWITCH_OVERVIEW_JS)
+        print(f"🗂️ 切换标签: {res}")
+        if isinstance(res, str) and res.startswith("clicked"):
+            time.sleep(3)
+        return res
+    except Exception as e:
+        print(f"⚠️ 切换标签失败: {e}")
+        return "error"
+
+
+def _dump_buttons(sb, tag=""):
+    try:
+        info = sb.execute_script("""
+        (function(){
+            var bs = document.querySelectorAll('button');
+            var texts = [];
+            for (var i = 0; i < bs.length && i < 40; i++)
+                texts.push((bs[i].innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 30));
+            var body = (document.body.innerText || '').replace(/\\s+/g, ' ');
+            return {
+                url: location.href,
+                buttons: bs.length,
+                texts: texts,
+                has_renew: body.indexOf('Renew') >= 0,
+                snippet: body.slice(0, 300),
+                scrollY: Math.round(window.scrollY),
+                docH: document.body.scrollHeight
+            };
+        })()
+        """) or {}
+        print(f"🔍 诊断[{tag}] url={info.get('url')} buttons={info.get('buttons')} "
+              f"scrollY={info.get('scrollY')}/{info.get('docH')} 含Renew={info.get('has_renew')}")
+        print(f"   正文: {str(info.get('snippet'))[:220]}")
+        print(f"   按钮: {info.get('texts')}")
+    except Exception as e:
+        print(f"⚠️ 诊断失败: {e}")
+
+
 def _ensure_clickable(sb, label: str, tries: int = 20) -> bool:
     """反复清广告遮挡，直到元素中心点 elementFromPoint 命中该按钮本身"""
     last = {}
+    missing = 0
     for i in range(tries):
         _close_extra_pages(sb)
         try:
@@ -553,8 +616,15 @@ def _ensure_clickable(sb, label: str, tries: int = 20) -> bool:
         if last.get("ok"):
             print(f"✅ 已确认「{label}」中心点无遮挡、可点击 (x={last.get('x')}, y={last.get('y')})")
             return True
-        print(f"⏳ 第 {i+1} 轮：「{label}」仍不可点 —— {last.get('reason')}")
         reason = str(last.get("reason") or "")
+        print(f"⏳ 第 {i+1} 轮：「{label}」仍不可点 —— {reason}")
+        if reason == "button-not-found":
+            missing += 1
+            if missing >= 4:
+                print(f"❌ 连续 {missing} 轮页面上没有「{label}」按钮，提前退出")
+                return False
+        else:
+            missing = 0
         if reason.startswith("blocked-by") and last.get("x") is not None:
             try:
                 res = sb.execute_script(_REMOVE_BLOCKER_JS, last.get("x"), last.get("y"))
@@ -579,7 +649,7 @@ def _fetch_renewal(sb):
     if not sid:
         return None
     try:
-        raw = sb.execute_async_script(_FETCH_RENEWAL_JS, sid, EMAIL or "")
+        raw = sb.driver.execute_async_script(_FETCH_RENEWAL_JS, sid, EMAIL or "")
     except Exception as e:
         print(f"⚠️ 读取 renewal 失败: {e}")
         return None
@@ -642,13 +712,31 @@ def _open_renew_modal(sb):
     print("\n🔄 查找 Renew Server 按钮...")
     try:
         sb.execute_script(_NO_POPUP_JS)
+        sb.execute_script("window.scrollTo(0, 0);")
     except Exception:
         pass
+    time.sleep(2)
 
     if not _click_verified(sb, "Renew Server"):
-        print("❌ Renew Server 按钮始终被遮挡或点不动")
-        sb.save_screenshot("renew_button_fail.png")
-        return None
+        _dump_buttons(sb, "首轮未找到")
+        print("🔄 回退：切换标签 / 重新加载详情页后重试")
+        try:
+            _switch_to_overview(sb)
+            if not _click_verified(sb, "Renew Server", tries=4):
+                sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
+                time.sleep(6)
+                _dismiss_notice(sb)
+                sb.execute_script(_NO_POPUP_JS)
+                sb.execute_script("window.scrollTo(0, 0);")
+                time.sleep(2)
+                _switch_to_overview(sb)
+        except Exception as e:
+            print(f"⚠️ 回退重试失败: {e}")
+        if not _click_verified(sb, "Renew Server"):
+            _dump_buttons(sb, "回退后仍未找到")
+            print("❌ Renew Server 按钮始终被遮挡或点不动")
+            sb.save_screenshot("renew_button_fail.png")
+            return None
     print("🖱️ 已点击 Renew Server")
 
     time.sleep(3)
