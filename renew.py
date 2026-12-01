@@ -369,6 +369,16 @@ def _goto_server_page(sb) -> bool:
         print("🛡️ 已屏蔽 window.open 弹窗")
     except Exception as e:
         print(f"⚠️ 屏蔽弹窗失败: {e}")
+
+    for _ in range(3):
+        _close_extra_pages(sb)
+        try:
+            removed = sb.execute_script(_PURGE_ADS_JS) or 0
+        except Exception:
+            removed = 0
+        if removed:
+            print(f"🧹 首屏清理：移除 {removed} 个广告遮挡")
+        time.sleep(1)
     print(f"📄 当前页面: {sb.get_current_url()}")
     return True
 
@@ -416,6 +426,146 @@ fetch('/api/pelican/server?id=' + encodeURIComponent(sid) + '&email=' + encodeUR
   .then(function(d){ cb(JSON.stringify(d && d.renewal ? d.renewal : d)); })
   .catch(function(e){ cb('ERR:' + e); });
 """
+
+
+_PURGE_ADS_JS = """
+(function(){
+    var vw = innerWidth, vh = innerHeight;
+    var keep = /confirm|renew server|renewal|human verification/i;
+    var ads = [];
+
+    document.querySelectorAll('iframe').forEach(function(f){
+        var s = (f.src || '').toLowerCase();
+        if (!s || s.indexOf('about:blank') === 0) return;
+        if (/coalbyte\\.com|challenges\\.cloudflare\\.com|supabase|recaptcha|turnstile/.test(s)) return;
+        ads.push(f);
+    });
+
+    var nodes = document.querySelectorAll('div,section,aside,inset');
+    for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!el.parentNode) continue;
+        var r = el.getBoundingClientRect();
+        var area = Math.max(0, r.width) * Math.max(0, r.height);
+        if (area < vw * vh * 0.45) continue;
+        var cs = getComputedStyle(el);
+        if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+        if (keep.test(el.innerText || '')) continue;
+        if (el.querySelector('main')) continue;
+        ads.push(el);
+    }
+
+    var removed = 0;
+    for (var j = 0; j < ads.length; j++) {
+        try {
+            if (ads[j].parentNode) { ads[j].parentNode.removeChild(ads[j]); removed++; }
+        } catch (e) {}
+    }
+
+    document.querySelectorAll('div').forEach(function(el){
+        var r = el.getBoundingClientRect();
+        if (r.width * r.height < vw * vh * 0.85) return;
+        var cs = getComputedStyle(el);
+        if (cs.position !== 'fixed') return;
+        if (keep.test(el.innerText || '')) return;
+        el.style.pointerEvents = 'none';
+        el.style.zIndex = '-1';
+    });
+    document.documentElement.style.overflow = '';
+    document.body.style.overflow = '';
+    return removed;
+})()
+"""
+
+_POINT_CHECK_JS = """
+(function(label){
+    var btns = document.querySelectorAll('button');
+    var b = null;
+    for (var i = 0; i < btns.length; i++) {
+        var t = (btns[i].innerText || '').trim();
+        if (t && t.indexOf(label) >= 0) { b = btns[i]; break; }
+    }
+    if (!b) return {ok: false, reason: 'button-not-found'};
+    var r = b.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return {ok: false, reason: 'zero-size'};
+    var x = Math.round(r.left + r.width / 2);
+    var y = Math.round(r.top + r.height / 2);
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight)
+        return {ok: false, reason: 'out-of-viewport', x: x, y: y};
+    var top = document.elementFromPoint(x, y);
+    if (!top) return {ok: false, reason: 'nothing-at-point', x: x, y: y};
+    var ok = (top === b) || b.contains(top) ||
+             (top.closest && top.closest('button') === b);
+    if (ok) return {ok: true, x: x, y: y};
+    var desc = top.tagName + '.' + String(top.className || '').slice(0, 50);
+    return {ok: false, reason: 'blocked-by:' + desc, x: x, y: y};
+})('%s')
+"""
+
+_CLICK_AT_POINT_JS = """
+(function(x, y){
+    var el = document.elementFromPoint(x, y);
+    if (!el) return 'no-element';
+    var btn = el.closest ? el.closest('button') : null;
+    if (!btn) return 'no-button-at-point';
+    btn.click();
+    return 'clicked:' + ((btn.innerText || '').trim().slice(0, 30));
+})"""
+
+
+_REMOVE_BLOCKER_JS = """
+(function(x, y){
+    var el = document.elementFromPoint(x, y);
+    if (!el) return 'none';
+    var cur = el, target = null;
+    for (var i = 0; i < 8 && cur; i++) {
+        var cs = getComputedStyle(cur);
+        if (cs.position === 'fixed' || cs.position === 'absolute') { target = cur; break; }
+        cur = cur.parentElement;
+    }
+    if (!target) target = el;
+    var txt = target.innerText || '';
+    if (/confirm|renew server|renewal|human verification/i.test(txt)) return 'protected';
+    var desc = target.tagName + '.' + String(target.className || '').slice(0, 40);
+    try {
+        if (target.parentNode) { target.parentNode.removeChild(target); return 'removed:' + desc; }
+    } catch (e) {}
+    return 'fail';
+})"""
+
+
+def _ensure_clickable(sb, label: str, tries: int = 20) -> bool:
+    """反复清广告遮挡，直到元素中心点 elementFromPoint 命中该按钮本身"""
+    last = {}
+    for i in range(tries):
+        _close_extra_pages(sb)
+        try:
+            removed = sb.execute_script(_PURGE_ADS_JS) or 0
+        except Exception as e:
+            removed = 0
+            print(f"⚠️ 清理遮挡异常: {e}")
+        if removed:
+            print(f"🧹 第 {i+1} 轮：移除 {removed} 个广告遮挡")
+        try:
+            last = sb.execute_script(_POINT_CHECK_JS % label) or {}
+        except Exception as e:
+            last = {"ok": False, "reason": f"point-check-error:{e}"}
+        if last.get("ok"):
+            print(f"✅ 已确认「{label}」中心点无遮挡、可点击 (x={last.get('x')}, y={last.get('y')})")
+            return True
+        print(f"⏳ 第 {i+1} 轮：「{label}」仍不可点 —— {last.get('reason')}")
+        reason = str(last.get("reason") or "")
+        if reason.startswith("blocked-by") and last.get("x") is not None:
+            try:
+                res = sb.execute_script(_REMOVE_BLOCKER_JS, last.get("x"), last.get("y"))
+                print(f"🧨 定点清除遮挡: {res}")
+            except Exception as e:
+                print(f"⚠️ 定点清除失败: {e}")
+        time.sleep(1.5)
+    safe = re.sub(r"[^0-9A-Za-z]+", "_", label)
+    sb.save_screenshot(f"blocked_{safe}.png")
+    print(f"❌ {tries} 轮清理后「{label}」仍被遮挡，已截图 blocked_{safe}.png")
+    return False
 
 
 def _server_id() -> str:
@@ -468,47 +618,39 @@ def _close_extra_pages(sb) -> int:
     return closed
 
 
+def _click_verified(sb, label: str, tries: int = 8) -> bool:
+    """先清遮挡并确认 elementFromPoint 命中按钮，再按坐标直点（绕过任何覆盖层）"""
+    for _ in range(3):
+        if not _ensure_clickable(sb, label, tries=tries):
+            time.sleep(2)
+            continue
+        try:
+            info = sb.execute_script(_POINT_CHECK_JS % label) or {}
+            res = sb.execute_script(_CLICK_AT_POINT_JS, info.get("x", 0), info.get("y", 0))
+            print(f"🖱️ 坐标点击结果: {res}")
+            if isinstance(res, str) and res.startswith("clicked"):
+                return True
+        except Exception as e:
+            print(f"⚠️ 坐标点击异常: {e}")
+        time.sleep(2)
+    return False
+
+
 def _open_renew_modal(sb):
     """点 Renew Server (5 Days)：可能弹确认框，也可能直接触发页面内 Turnstile。
     返回 'modal' / 'direct' / None"""
     print("\n🔄 查找 Renew Server 按钮...")
-    deadline = time.time() + 30
-    clicked = False
-    while time.time() < deadline:
-        try:
-            btn = sb.find_element('button:contains("Renew Server")', timeout=3)
-        except Exception:
-            btn = None
-        if btn is not None:
-            print(f"🔎 按钮文本: {(btn.text or '').strip()[:40]}")
-            try:
-                sb.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
-                time.sleep(0.8)
-                sb.execute_script(_NO_POPUP_JS)
-                btn.click()
-                clicked = True
-                print("🖱️ 已点击 Renew Server")
-                break
-            except Exception as e:
-                print(f"⚠️ 原生点击失败，改 JS 点击: {e}")
-                res = sb.execute_script(_CLICK_BY_TEXT_JS % "Renew Server")
-                if res.startswith("clicked"):
-                    clicked = True
-                    print(f"🖱️ 已用 JS 点击 {res.split(':', 1)[1]}")
-                    break
-        res = sb.execute_script(_CLICK_BY_TEXT_JS % "Renew Server")
-        if res.startswith("clicked"):
-            clicked = True
-            print(f"🖱️ 已用 JS 点击 {res.split(':', 1)[1]}（兜底）")
-            break
-        time.sleep(2)
+    try:
+        sb.execute_script(_NO_POPUP_JS)
+    except Exception:
+        pass
 
-    if not clicked:
-        print("❌ 未找到 Renew Server 按钮")
+    if not _click_verified(sb, "Renew Server"):
+        print("❌ Renew Server 按钮始终被遮挡或点不动")
         sb.save_screenshot("renew_button_fail.png")
         return None
+    print("🖱️ 已点击 Renew Server")
 
-    # 点击会带出广告 popunder，先关掉再回到主页面
     time.sleep(3)
     _close_extra_pages(sb)
 
@@ -566,38 +708,25 @@ def _confirm_renewal(sb) -> bool:
         print("ℹ️ 确认框中无 Turnstile，直接点击 Confirm Renewal")
 
     print("🖱️ 点击 Confirm Renewal...")
-    deadline = time.time() + 45
-    while time.time() < deadline:
-        try:
-            res = sb.execute_script(_MODAL_CONFIRM_JS)
-        except Exception:
-            res = "notfound"
-        if isinstance(res, str) and res.startswith("clicked"):
-            print(f"🖱️ 已点击 {res.split(':', 1)[1]}")
+    for label in ("Confirm Renewal", "Confirm"):
+        if _click_verified(sb, label, tries=10):
+            print(f"✅ 已确认并点击「{label}」")
             time.sleep(8)
             _close_extra_pages(sb)
             return True
-        if res == "disabled":
-            print("⏳ Confirm 按钮暂不可点，等待...")
+        print(f"⚠️「{label}」点位校验失败，尝试下一个文案...")
 
-        try:
-            btn = sb.find_element('button:contains("Confirm")', timeout=2)
-        except Exception:
-            btn = None
-        if btn is not None:
-            try:
-                if btn.get_attribute("disabled") is None and (btn.get_attribute("aria-disabled") or "").lower() != "true":
-                    btn.click()
-                    print("🖱️ 已原生点击 Confirm 按钮")
-                    time.sleep(8)
-                    _close_extra_pages(sb)
-                    return True
-            except Exception:
-                pass
-        _close_extra_pages(sb)
-        time.sleep(2)
+    try:
+        res = sb.execute_script(_MODAL_CONFIRM_JS)
+        if isinstance(res, str) and res.startswith("clicked"):
+            print(f"🖱️ 弹窗兜底点击成功: {res.split(':', 1)[1]}")
+            time.sleep(8)
+            _close_extra_pages(sb)
+            return True
+    except Exception:
+        pass
 
-    print("❌ 未找到可用的 Confirm Renewal 按钮")
+    print("❌ 未找到可用的 Confirm Renewal 按钮（已确认遮挡清理失败）")
     sb.save_screenshot("confirm_renewal_fail.png")
     return False
 

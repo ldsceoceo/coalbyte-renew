@@ -26,6 +26,16 @@
 
 `NODE_LINK` 支持 VLESS / VMess / Trojan / tuic / anytls / hysteria2 / SOCKS5 完整分享链接，不配置则直连。工作流用 `https://main.ssss.nyc.mn/setup_proxy.sh` 起 sing-box，脚本读 `IS_PROXY` / `PROXY_SERVER`。
 
+### 广告遮挡处理（coalbyte 特有）
+
+点 `Renew Server` 会疯狂弹 popunder 广告页，而且站点会插全屏透明遮罩挡住按钮，普通 click 全部点空。脚本做了三层：
+
+1. 进入详情页前覆盖 `window.open`，并在捕获阶段拦截指向非 coalbyte 域的 `a[target=_blank]`
+2. `_PURGE_ADS_JS`：删除广告域 iframe、覆盖面 ≥45% 视口且不含 `confirm/renew server` 文案的 `fixed/absolute` 容器，并给全屏容器置 `pointer-events:none`
+3. `_ensure_clickable()`：用 `document.elementFromPoint(中心点)` 校验按钮真的在最上层，被挡就 `blocked-by:<元素>` 定点递归清除，逐轮打日志，20 轮仍失败才截图放弃（`blocked_Renew_Server.png`）
+
+只有校验通过才会按坐标点击，日志里会出现 `✅ 已确认「Renew Server」中心点无遮挡、可点击 (x=.., y=..)`。
+
 ### 注意事项
 
 - 一个节点尽量只跑一两个账号，盾过不去时先换节点
