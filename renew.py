@@ -909,6 +909,14 @@ def _expiry_of(renewal):
 
 def _check_renew_result(sb, before=None):
     print("\n📋 检查续期结果...")
+    try:
+        sb.save_screenshot("after_confirm.png")
+        snippet = sb.execute_script(
+            "(function(){return ((document.body.innerText||'').replace(/\\s+/g,' ')).slice(0,600);})()"
+        )
+        print(f"📄 页面正文: {snippet}")
+    except Exception as e:
+        print(f"⚠️ 抓取页面正文失败: {e}")
     msg = ""
     for _ in range(4):
         try:
