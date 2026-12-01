@@ -476,13 +476,21 @@ _MODAL_CONFIRM_JS = """
 """
 
 _FETCH_RENEWAL_JS = """
-var cb = arguments[arguments.length - 1];
-var sid = %s, email = %s;
-fetch('/api/pelican/server?id=' + encodeURIComponent(sid) + '&email=' + encodeURIComponent(email))
-  .then(function(r){ return r.json(); })
-  .then(function(d){ cb(JSON.stringify(d && d.renewal ? d.renewal : d)); })
-  .catch(function(e){ cb('ERR:' + e); });
-"""
+(function(){
+    var sid = %s, email = %s;
+    try {
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', '/api/pelican/server?id=' + encodeURIComponent(sid) +
+                        '&email=' + encodeURIComponent(email), false);
+        xhr.send(null);
+        if (xhr.status < 200 || xhr.status >= 300) return 'ERR:HTTP' + xhr.status;
+        var d = JSON.parse(xhr.responseText);
+        var r = d && d.renewal ? d.renewal : d;
+        return 'OK:' + JSON.stringify(r);
+    } catch (e) {
+        return 'ERR:' + e;
+    }
+})()"""
 
 
 _PURGE_ADS_JS = """
@@ -713,19 +721,21 @@ def _fetch_renewal(sb):
     for attempt in range(3):
         try:
             script = _FETCH_RENEWAL_JS % (json.dumps(sid), json.dumps(EMAIL or ""))
-            raw = sb.driver.execute_async_script(script)
+            raw = sb.execute_script(script)
             break
         except Exception as e:
             print(f"⚠️ 读取 renewal 失败（第 {attempt+1} 次）: {e}")
             time.sleep(2)
-    if raw is None:
+    if not raw:
         return None
-    if not raw or raw.startswith("ERR:"):
-        print(f"⚠️ 读取 renewal 失败: {raw}")
+    raw = str(raw)
+    if not raw.startswith("OK:"):
+        print(f"⚠️ 读取 renewal 失败: {raw[:160]}")
         return None
     try:
-        return json.loads(raw)
-    except Exception:
+        return json.loads(raw[3:])
+    except Exception as e:
+        print(f"⚠️ 解析 renewal 失败: {e}")
         return None
 
 
