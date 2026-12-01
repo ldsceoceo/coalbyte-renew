@@ -730,8 +730,9 @@ def _fetch_renewal(sb):
         return None
     raw = str(raw)
     if not raw.startswith("OK:"):
-        print(f"⚠️ 读取 renewal 失败: {raw[:160]}")
+        print(f"⚠️ 读取 renewal 失败: {raw[:200]}")
         return None
+    print(f"🔎 renewal 原始返回: {raw[3:][:300]}")
     try:
         return json.loads(raw[3:])
     except Exception as e:
@@ -909,16 +910,22 @@ def _expiry_of(renewal):
 
 def _check_renew_result(sb, before=None):
     print("\n📋 检查续期结果...")
+    body = ""
     try:
         sb.save_screenshot("after_confirm.png")
-        snippet = sb.execute_script(
-            "(function(){return ((document.body.innerText||'').replace(/\\s+/g,' ')).slice(0,600);})()"
-        )
-        print(f"📄 页面正文: {snippet}")
+        body = sb.execute_script(
+            "(function(){return ((document.body.innerText||'').replace(/\\s+/g,' ')).slice(0,1200);})()"
+        ) or ""
+        print(f"📄 页面正文: {body[:500]}")
     except Exception as e:
         print(f"⚠️ 抓取页面正文失败: {e}")
+
+    remain = re.search(r"(\d+\s*days?\s*:\s*\d+\s*hr\s*:\s*\d+\s*min\s*:\s*\d+\s*sec)", body, re.I)
+    renewed = re.search(r"[^.。!]{0,50}renewed[^.。!]{0,60}", body, re.I)
+    remain_txt = remain.group(1) if remain else ""
+
     msg = ""
-    for _ in range(4):
+    for _ in range(3):
         try:
             msg = sb.execute_script(_PAGE_MSG_JS) or ""
         except Exception:
@@ -932,40 +939,39 @@ def _check_renew_result(sb, before=None):
     can_renew = after_renewal.get("canRenew") if isinstance(after_renewal, dict) else None
     print(f"🗓️  到期时间: 续期前={before} 续期后={after} canRenew={can_renew}")
 
-    extra = ""
+    extra_parts = []
     if before and after and before != after:
-        extra = f"到期 {before} → {after}"
-    elif after:
-        extra = f"当前到期 {after}"
-    if msg:
-        extra = (extra + " | " + msg) if extra else msg
+        extra_parts.append(f"到期 {before} → {after}")
+    if remain_txt:
+        extra_parts.append(f"剩余 {remain_txt}")
+    if renewed:
+        extra_parts.append(renewed.group(0).strip())
+    elif msg:
+        extra_parts.append(msg)
+    extra = " | ".join(extra_parts)
 
-    if before and after and before != after:
+    if renewed or (before and after and before != after):
         send_tg_message("✅", "续期成功", extra)
+        return
+    if can_renew is False:
+        send_tg_message("✅", "续期成功（canRenew 已置 false）", extra)
         return
     if can_renew is True:
         send_tg_message("⚠️", "续期未生效（canRenew 仍为 true）", extra)
         return
-    if can_renew is False and after == before:
-        send_tg_message("✅", "续期成功（canRenew 已置 false）", extra)
-        return
-
     if msg:
         low = msg.lower()
-        print(f"📩 页面提示: {msg}")
-        if any(kw in low for kw in ("renewed", "success", "extended", "已续期")):
-            send_tg_message("✅", "续期成功", extra)
-        elif any(kw in low for kw in ("can't renew", "cannot renew", "unable", "too early", "not yet")):
+        if any(kw in low for kw in ("can't renew", "cannot renew", "unable", "too early", "not yet")):
             send_tg_message("⏳", "未到续期时间", extra)
-        elif any(kw in low for kw in ("fail", "error", "invalid", "验证失败")):
+            return
+        if any(kw in low for kw in ("fail", "error", "invalid", "验证失败")):
             send_tg_message("❌", "续期失败", extra)
-        else:
-            send_tg_message("ℹ️", "续期操作已执行", extra)
-    else:
-        print("ℹ️ 未检测到明确提示，且 API 无法确认结果")
-        print(f"  当前 URL: {sb.get_current_url()}")
-        sb.save_screenshot("renew_result_unknown.png")
-        send_tg_message("ℹ️", "续期操作已执行", extra or "未检测到明确提示")
+            return
+
+    print("ℹ️ 未捕获到成功文案，且 API 无法确认结果")
+    print(f"  当前 URL: {sb.get_current_url()}")
+    sb.save_screenshot("renew_result_unknown.png")
+    send_tg_message("ℹ️", "续期操作已执行", extra or "未检测到明确提示")
 
 
 def renew_server(sb):
