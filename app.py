@@ -26,6 +26,7 @@ except ImportError:
 
 # --- 环境变量 ---
 EMAIL = (os.environ.get("EMAIL") or "").strip()
+PASSWORD = (os.environ.get("PASSWORD") or "").strip()
 SERVER_IDS = [
     s.strip()
     for s in (os.environ.get("SERVER_IDS") or os.environ.get("SERVER_ID") or "").split(",")
@@ -44,6 +45,11 @@ STATUS_API = "/api/pelican/server"
 RENEW_API = "/api/pelican/renew"
 SITEKEY = os.environ.get("TURNSTILE_SITEKEY") or "0x4AAAAAAGUbJl92hTccKCV2"
 PLATFORM = "CoalByte"
+
+SUPABASE_REF = os.environ.get("COAL_SUPABASE_REF") or "qkizsksiasriyrifkimk"
+COAL_SUPABASE_SESSION = os.environ.get("COAL_SUPABASE_SESSION") or ""
+SERVER_PAGE = f"{BASE_URL}/en/dashboard/server?id={{sid}}&tab=overview"
+LOGGED_IN = False
 
 # --- 代理配置（由工作流 shell 脚本写入 $GITHUB_ENV）---
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
@@ -363,40 +369,33 @@ def handle_cloudflare(page, timeout=240):
 
 
 def solve_modal_turnstile(page, timeout=90):
-    """处理页面内的 Turnstile 组件（点击复选框直到拿到 token），基座逻辑"""
     log("🛡️ 开始处理 Turnstile 验证...")
     start = time.time()
     last_click = 0
     clicks = 0
     no_frame_seconds = 0
-    warned_no_token = False
     while time.time() - start < timeout:
+        # 1) token 已生成 → 验证通过
         if _get_turnstile_token(page):
             log("✅ Turnstile 验证通过！")
             return True
         frames = _find_visible_cf_frames(page)
         if not frames:
+            # 弹窗里还没有 Turnstile（可能没加载出来），等 20 秒后视为无需验证
             no_frame_seconds += 1
             if no_frame_seconds >= 20 and clicks == 0:
-                if not _turnstile_ready(page):
-                    log("❌ Turnstile 组件始终未渲染，放弃等待")
-                    return False
                 log("ℹ️ 未检测到 Turnstile 验证框，无需验证。")
                 return True
             time.sleep(1)
             continue
         no_frame_seconds = 0
-        if clicks == 0 and time.time() - start < 12:
-            time.sleep(1)
-            continue
+        # 2) 已点击过且框内复选框消失（变成对勾）→ 视为通过（token 字段名可能被站点自定义时兜底）
         if clicks > 0 and time.time() - last_click > 4 and not _cf_checkbox_visible(page):
             time.sleep(2)
-            if _get_turnstile_token(page):
-                log("✅ Turnstile 验证通过！")
+            if not _cf_checkbox_visible(page):
+                log("✅ Turnstile 复选框已消失，视为验证通过！")
                 return True
-            if not warned_no_token:
-                log(f"⚠️ 复选框已消失但未取到 token，继续等待（{_ts_debug(page)}）")
-                warned_no_token = True
+        # 3) 存在可见验证框时，每隔几秒重试点击
         if time.time() - last_click > 6 and _cf_checkbox_visible(page):
             log(f"🖱️ 点击 Turnstile 复选框（第 {clicks + 1} 次）...")
             if _click_cf_checkbox(page, frames[-1]):
@@ -418,6 +417,25 @@ def solve_modal_turnstile(page, timeout=90):
     return False
 
 
+def apply_supabase_session(ctx):
+    """Inject Supabase session into localStorage so the dashboard loads signed in."""
+    if not COAL_SUPABASE_SESSION:
+        return False
+    try:
+        payload = json.loads(COAL_SUPABASE_SESSION)
+    except Exception as exc:
+        log(f"COAL_SUPABASE_SESSION is not valid JSON: {exc}")
+        return False
+    key = f"sb-{SUPABASE_REF}-auth-token"
+    script = (
+        "(() => { try { localStorage.setItem(%s, %s); } catch (e) {} })()"
+        % (json.dumps(key), json.dumps(json.dumps(payload)))
+    )
+    ctx.add_init_script(script)
+    log("Supabase session injected")
+    return True
+
+
 def open_browser(p, proxy_server=None):
     """启动浏览器，返回 (browser, page)。优先 patchright（反检测内核），未安装则退回原生 playwright。"""
     proxy_arg = {"server": proxy_server} if proxy_server else None
@@ -429,6 +447,7 @@ def open_browser(p, proxy_server=None):
             proxy=proxy_arg,
         )
         ctx = browser.new_context(viewport=None, proxy=proxy_arg, bypass_csp=True)
+        apply_supabase_session(ctx)
         page = ctx.new_page()
         return browser, page
     log("⚠️ 未安装 patchright（建议 pip install patchright），退回原生 playwright，过 Cloudflare 能力较弱")
@@ -738,9 +757,157 @@ def _wait_token(page, timeout=20):
     return _get_turnstile_token(page)
 
 
-def renew_service(page, sid):
+def login_with_password(page, retries=2):
+    """Email + password login, same skeleton as the eooce base script."""
+    for attempt in range(1, retries + 1):
+        try:
+            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+            handle_cloudflare(page, timeout=240)
+            page.wait_for_timeout(5000)
+            user_input = page.locator(
+                'input[name="email"], input[type="email"], input[name="username"]'
+            ).first
+            pwd_input = page.locator('input[name="password"], input[type="password"]').first
+            try:
+                user_input.wait_for(state="visible", timeout=30000)
+            except Exception:
+                handle_cloudflare(page, timeout=120)
+                user_input.wait_for(state="visible", timeout=30000)
+            user_input.fill(EMAIL, timeout=10000)
+            pwd_input.fill(PASSWORD, timeout=10000)
+            page.wait_for_timeout(800)
+            try:
+                solve_modal_turnstile(page, timeout=90)
+            except Exception:
+                pass
+            page.wait_for_timeout(2000)
+            try:
+                page.click('button[type="submit"]', timeout=10000)
+            except Exception:
+                page.locator(
+                    'button:has-text("Sign in"), button:has-text("Log in"), button:has-text("登录")'
+                ).first.click(timeout=10000)
+            start = time.time()
+            while time.time() - start < 90:
+                if "/en/login" not in page.url:
+                    log(f"Login navigated to {page.url}")
+                    return True
+                try:
+                    if _is_security_check_page(page) or _has_interstitial_iframe(page):
+                        handle_cloudflare(page, timeout=60)
+                except Exception:
+                    pass
+                page.wait_for_timeout(1000)
+            log(f"Login attempt {attempt} did not leave the login page")
+        except Exception as exc:
+            log(f"Login error (attempt {attempt}): {exc}")
+        if attempt < retries:
+            page.wait_for_timeout(3000)
+    return False
+
+
+def _click_renew_button(page, timeout=30):
+    deadline = time.time() + timeout
+    selectors = ['button:has-text("Renew Server")', 'button:has-text("Renew")']
+    while time.time() < deadline:
+        for sel in selectors:
+            try:
+                btn = page.locator(sel).first
+                if btn.count() and btn.is_visible() and btn.is_enabled():
+                    btn.click(timeout=5000)
+                    log("Clicked Renew Server button")
+                    return True
+            except Exception:
+                continue
+        page.wait_for_timeout(1000)
+    return False
+
+
+def _modal_ready(page, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for text in ("HUMAN VERIFICATION", "RENEWAL CONFIRMATION", "Confirm Renewal"):
+            try:
+                if page.get_by_text(text, exact=False).count() > 0:
+                    return True
+            except Exception:
+                pass
+        page.wait_for_timeout(500)
+    return False
+
+
+def _modal_verified(page):
+    for text in ("Verification passed", "验证通过", "验证成功"):
+        try:
+            if page.get_by_text(text, exact=False).count() > 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _click_confirm_renewal(page, timeout=45):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            btn = page.locator('button:has-text("Confirm Renewal")').first
+            if btn.count() and btn.is_visible():
+                disabled = btn.get_attribute("disabled")
+                aria = (btn.get_attribute("aria-disabled") or "").lower()
+                if disabled is None and aria != "true":
+                    btn.click(timeout=5000)
+                    log("Clicked Confirm Renewal")
+                    return True
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+    return False
+
+
+def renew_via_ui(page, sid, old_due=None):
+    """Renew through the site modal: click Renew Server, solve the interactive Turnstile, confirm, verify expiresAt."""
+    page.goto(SERVER_PAGE.format(sid=sid), wait_until="domcontentloaded", timeout=60000)
+    handle_cloudflare(page, timeout=120)
+    page.wait_for_timeout(3000)
+    if not _click_renew_button(page):
+        return False, "Renew Server button not found (session missing or button disabled)"
+    if not _modal_ready(page):
+        return False, "Renewal modal did not appear"
+    deadline = time.time() + 120
+    clicks = 0
+    while time.time() < deadline:
+        if _modal_verified(page):
+            break
+        try:
+            _click_cf_checkbox(page)
+            clicks += 1
+        except Exception:
+            pass
+        page.wait_for_timeout(4000)
+    else:
+        return False, f"Turnstile verification timeout ({_ts_debug(page)})"
+    log(f"Turnstile verified after {clicks} click attempts")
+    if not _click_confirm_renewal(page):
+        return False, "Confirm Renewal stayed disabled"
+    for _ in range(20):
+        page.wait_for_timeout(3000)
+        new_due, _remaining = api_precheck(sid)
+        if new_due and new_due != old_due:
+            return True, {"expiresAt": new_due}
+    return False, "Confirm clicked but expiresAt unchanged"
+
+
+def renew_service(page, sid, old_due=None):
     """完成 Turnstile 验证并提交续期，返回 (是否成功, 数据或错误信息)"""
     msg = "未知错误"
+    if COAL_SUPABASE_SESSION or LOGGED_IN:
+        try:
+            ok, detail = renew_via_ui(page, sid, old_due)
+            if ok:
+                return True, detail
+            log(f"UI renewal path failed: {detail}")
+        except Exception as exc:
+            log(f"UI renewal path error: {exc}")
     try:
         if not load_turnstile_api(page):
             return False, "Turnstile api.js 加载失败"
@@ -853,15 +1020,27 @@ def run_renewals(p, proxy, due, servers):
     try:
         browser, page = open_browser(p, proxy)
         attach_net_log(page)
-        log("🌐 打开 coalbyte 页面...")
-        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
-        handle_cloudflare(page, timeout=120)
-        if not load_turnstile_api(page):
-            log(f"⚠️ 通道 {label} 无法加载 Turnstile，切换下一个通道")
-            return False, results
-        log(f"✅ 通道 {label} 已就绪")
+        global LOGGED_IN
+        LOGGED_IN = bool(COAL_SUPABASE_SESSION)
+        if COAL_SUPABASE_SESSION:
+            log(f"✅ 通道 {label} 已就绪（session 模式，走弹窗点击续期）")
+        elif PASSWORD:
+            if not login_with_password(page):
+                log(f"⚠️ 通道 {label} 账号密码登录失败，切换下一个通道")
+                return False, results
+            LOGGED_IN = True
+            log(f"✅ 通道 {label} 已就绪（登录成功，走弹窗点击续期）")
+        else:
+            log("⚠️ 未配置 PASSWORD，退回匿名 widget 取 token 模式")
+            log("🌐 打开 coalbyte 页面...")
+            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+            handle_cloudflare(page, timeout=120)
+            if not load_turnstile_api(page):
+                log(f"⚠️ 通道 {label} 无法加载 Turnstile，切换下一个通道")
+                return False, results
+            log(f"✅ 通道 {label} 已就绪")
         for sid, old_due in due:
-            ok, detail = renew_service(page, sid)
+            ok, detail = renew_service(page, sid, old_due)
             if ok:
                 new_due = detail.get("expiresAt")
                 days = detail.get("renewalDays")
@@ -890,6 +1069,8 @@ def run_renewals(p, proxy, due, servers):
 def main():
     log(
         f"🔍 凭证检测: EMAIL={'已配置' if EMAIL else '未配置'}, "
+        f"PASSWORD={'已配置' if PASSWORD else '未配置'}, "
+        f"SESSION={'已配置' if COAL_SUPABASE_SESSION else '未配置'}, "
         f"SERVER_IDS={','.join(SERVER_IDS) or '未配置'}, 间隔={RENEW_INTERVAL_HOURS}h"
     )
     if not EMAIL or not SERVER_IDS:
