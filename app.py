@@ -90,19 +90,24 @@ def build_proxies():
     return None
 
 
-def probe_proxy(timeout=15):
-    """通过代理访问轻量接口，判断代理节点是否可用。"""
-    try:
-        resp = cffi_requests.get(
-            f"{BASE_URL}/api/maintenance",
-            proxies=build_proxies(),
-            impersonate="chrome",
-            timeout=timeout,
-        )
-        return resp.status_code < 500
-    except Exception as exc:
-        log(f"代理探测失败: {str(exc)[:120]}")
-        return False
+def probe_proxy(timeout=20, retries=3):
+    """通过代理访问 Cloudflare 轻量接口，判断代理节点是否可用。"""
+    for i in range(1, retries + 1):
+        try:
+            resp = cffi_requests.get(
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                proxies=build_proxies(),
+                impersonate="chrome",
+                timeout=timeout,
+            )
+            if resp.status_code < 500:
+                return True
+            log(f"代理探测异常状态（第 {i}/{retries} 次）: HTTP {resp.status_code}")
+        except Exception as exc:
+            log(f"代理探测失败（第 {i}/{retries} 次）: {str(exc)[:120]}")
+        if i < retries:
+            time.sleep(3)
+    return False
 
 
 def open_browser(p):
@@ -239,7 +244,6 @@ def hours_since(iso_text):
 
 def fetch_server(sid, timeout=25):
     """GET 状态查询（已无续期副作用）。代理失败时自动回退直连。返回 (expires, remaining, 通道)。"""
-    global USE_PROXY
     url = f"{BASE_URL}/api/pelican/server"
     headers = {"Accept": "application/json", "Referer": f"{BASE_URL}/en/dashboard"}
     attempts = []
@@ -258,20 +262,19 @@ def fetch_server(sid, timeout=25):
             data = resp.json()
             renewal = (data.get("server") or {}).get("renewal") or {}
             if label == "直连" and USE_PROXY:
-                log(f"[{sid}] 代理不可用，已切换直连")
-                USE_PROXY = False
+                log(f"[{sid}] 预检改走直连（浏览器通道保持不变）")
             return renewal.get("expiresAt"), renewal.get("remainingSeconds"), label
         except Exception as exc:
             log(f"[{sid}] 预检失败（{label}）: {str(exc)[:140]}")
     return None, None, None
 
 
-def goto_with_retry(page, url, retries=3):
+def goto_with_retry(page, url, retries=3, timeout=30000):
     """打开页面，失败重试。"""
     last = None
     for i in range(1, retries + 1):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
             return True
         except Exception as exc:
             last = exc
@@ -279,6 +282,27 @@ def goto_with_retry(page, url, retries=3):
             if i < retries:
                 page.wait_for_timeout(3000)
     raise RuntimeError(f"页面打开失败: {last}")
+
+
+def open_browser_and_goto(p, url):
+    """启动浏览器并打开页面；代理通道打不开时自动回退直连重开。"""
+    global USE_PROXY
+    browser, page = open_browser(p)
+    try:
+        goto_with_retry(page, url, retries=2)
+        return browser, page
+    except Exception as exc:
+        if not USE_PROXY:
+            raise
+        log(f"代理通道打开页面失败，回退直连: {str(exc)[:140]}")
+        try:
+            browser.close()
+        except Exception:
+            pass
+        USE_PROXY = False
+        browser, page = open_browser(p)
+        goto_with_retry(page, url, retries=3)
+        return browser, page
 
 
 def inject_turnstile(page, retries=3):
@@ -297,7 +321,7 @@ def inject_turnstile(page, retries=3):
                     s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
                     s.onerror = () => stop(false);
                     document.head.appendChild(s);
-                    setTimeout(() => stop(ready()), 15000);
+                    setTimeout(() => stop(ready()), 25000);
                 })"""
             )
         except Exception as exc:
@@ -516,8 +540,7 @@ def main():
         if probe_proxy():
             log(f"代理可用 {PROXY_SERVER}")
         else:
-            log("代理不可用，改用直连")
-            USE_PROXY = False
+            log("代理探测未通过，仍按代理启动浏览器（打开失败再回退直连）")
 
     due = []
     for sid in SERVER_IDS:
@@ -555,8 +578,11 @@ def main():
             log(f"浏览器使用代理 {PROXY_SERVER}")
         else:
             log("浏览器使用直连")
-        browser, page = open_browser(p)
-        goto_with_retry(page, f"{BASE_URL}/en/login")
+        browser, page = open_browser_and_goto(p, f"{BASE_URL}/en/login")
+        if USE_PROXY:
+            log(f"页面已加载（代理通道 {PROXY_SERVER}）")
+        else:
+            log("页面已加载（直连通道）")
         if not inject_turnstile(page):
             log("Turnstile 脚本加载失败，无法渲染验证组件")
             browser.close()
