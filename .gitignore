@@ -1,4 +1,6 @@
 agentscribe-*
 *.log
 __pycache__/
-.venv/AS/
+.venv/
+AS/
+*.png

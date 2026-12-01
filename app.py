@@ -178,6 +178,31 @@ def _get_turnstile_token(page):
         )
     except Exception:
         return None
+    if token:
+        return token
+    # 兜底：token 可能落在嵌套 frame 或站点自定义命名的隐藏域里，逐 frame 扫描
+    try:
+        for frame in page.frames:
+            if frame is page.main_frame:
+                continue
+            try:
+                t = frame.evaluate(
+                    """() => {
+                        for (const el of document.querySelectorAll(
+                            'input[name*="turnstile" i], input[id*="turnstile" i]'
+                        )) {
+                            if (el.value && el.value.length > 30) return el.value;
+                        }
+                        return null;
+                    }"""
+                )
+            except Exception:
+                continue
+            if t:
+                return t
+    except Exception:
+        pass
+    return None
 
 
 def _find_visible_cf_frames(page):
@@ -963,6 +988,73 @@ def _unblock_point(page, x, y, tries=6):
 
 
 
+def _expand_turnstile(page):
+    """展开 Turnstile iframe 的裁剪容器（katabump 篇 _EXPAND_JS 思路）：
+    向上遍历祖先把 overflow:hidden 改 visible，iframe 太小则强制 300x65。
+    否则坐标算对了也点在可视区外，静默失败。"""
+    try:
+        info = page.evaluate(
+            """() => {
+                function find(root) {
+                    const els = root.querySelectorAll('iframe[src*="challenges.cloudflare.com"]');
+                    for (const el of els) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 10 && r.height > 10) return el;
+                    }
+                    for (const el of root.querySelectorAll('*')) {
+                        if (el.shadowRoot) {
+                            const f = find(el.shadowRoot);
+                            if (f) return f;
+                        }
+                    }
+                    return null;
+                }
+                const el = find(document);
+                if (!el) return {found: false};
+                let node = el.parentElement, fixed = 0;
+                for (let i = 0; node && i < 20; i++, node = node.parentElement) {
+                    const cs = getComputedStyle(node);
+                    if (['hidden', 'clip', 'scroll', 'auto'].includes(cs.overflow)) {
+                        node.style.overflow = 'visible';
+                        fixed++;
+                    }
+                    if (['hidden', 'clip'].includes(cs.overflowX)) {
+                        node.style.overflowX = 'visible';
+                        fixed++;
+                    }
+                    if (['hidden', 'clip'].includes(cs.overflowY)) {
+                        node.style.overflowY = 'visible';
+                        fixed++;
+                    }
+                }
+                const r = el.getBoundingClientRect();
+                if (r.width < 300 || r.height < 65) {
+                    el.style.width = '300px';
+                    el.style.height = '65px';
+                    el.style.minWidth = '300px';
+                    el.style.minHeight = '65px';
+                }
+                const r2 = el.getBoundingClientRect();
+                return {
+                    found: true, fixed,
+                    before: {w: Math.round(r.width), h: Math.round(r.height)},
+                    after: {w: Math.round(r2.width), h: Math.round(r2.height)},
+                };
+            }"""
+        )
+        if not info.get("found"):
+            log("📐 页面内未找到 Turnstile iframe（展开跳过）")
+        else:
+            log(
+                "📐 展开 Turnstile 容器: 展开 %s 处裁剪, iframe %sx%s → %sx%s"
+                % (info.get("fixed", 0),
+                   info["before"]["w"], info["before"]["h"],
+                   info["after"]["w"], info["after"]["h"])
+            )
+    except Exception as exc:
+        log(f"📐 展开 Turnstile 容器失败: {exc}")
+
+
 def _ts_coords(page):
     try:
         coords = page.evaluate(
@@ -1002,12 +1094,35 @@ def _ts_coords(page):
             if box and box["width"] > 50 and box["height"] > 20:
                 log(f"📐 通过 iframe 边框定位验证组件 ({(frame.url or '')[:60]})")
                 return {
-                    "cx": int(box["x"] + 30),
-                    "cy": int(box["y"] + box["height"] / 2),
+                    "cx": int(box["x"] + random.uniform(18, 34)),
+                    "cy": int(box["y"] + box["height"] / 2 + random.uniform(-4, 4)),
                 }
     except Exception as exc:
         log(f"📐 iframe 定位验证组件失败: {exc}")
     return None
+
+
+def _human_click(page, cx, cy):
+    """人形化点击（eooce 时序）：预移到目标外 → 停顿 → 移入 → 按住后松开。
+    page.mouse 走 CDP，是 trusted 事件；失败再退化 OS 级点击。"""
+    try:
+        ox = cx + random.uniform(30, 60) * random.choice((-1, 1))
+        oy = cy + random.uniform(30, 60) * random.choice((-1, 1))
+        page.mouse.move(ox, oy)
+        time.sleep(random.uniform(0.15, 0.4))
+        page.mouse.move(
+            cx + random.uniform(-2, 2), cy + random.uniform(-2, 2),
+            steps=random.randint(6, 12),
+        )
+        time.sleep(random.uniform(0.05, 0.2))
+        page.mouse.down()
+        time.sleep(random.uniform(0.04, 0.1))
+        page.mouse.up()
+        log(f"🖱️ 人形化点击 ({cx},{cy})")
+        return True
+    except Exception as exc:
+        log(f"🖱️ 人形化点击失败，退化 OS 级点击: {exc}")
+        return _screen_click(page, cx, cy)
 
 
 def _activate_window():
@@ -1085,9 +1200,16 @@ def solve_turnstile_os(page, timeout=150, first_wait=8):
             except Exception as exc:
                 log(f"📐 定位验证组件异常: {exc}")
             if coords:
+                _expand_turnstile(page)
                 _unblock_point(page, coords["cx"], coords["cy"])
-                _screen_click(page, coords["cx"], coords["cy"])
+                _human_click(page, coords["cx"], coords["cy"])
                 log(f"🖱️ 第 {clicks} 次点击 Turnstile")
+                try:
+                    page.wait_for_timeout(800)
+                    page.screenshot(path=f"turnstile_click_{clicks:02d}.png")
+                    log(f"📸 已保存点击后截图: turnstile_click_{clicks:02d}.png")
+                except Exception as exc:
+                    log(f"📸 截图失败: {exc}")
             else:
                 log(f"👁️ 暂未定位到 Turnstile 组件（第 {clicks} 次探测）")
                 if clicks == 1:
