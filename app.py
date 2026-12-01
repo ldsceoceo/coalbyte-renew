@@ -287,13 +287,17 @@ def inject_turnstile(page, retries=3):
         try:
             ok = page.evaluate(
                 """() => new Promise((resolve) => {
-                    if (window.turnstile && typeof window.turnstile.render === 'function') return resolve(true);
+                    const ready = () => !!(window.turnstile && typeof window.turnstile.render === 'function');
+                    if (ready()) return resolve(true);
+                    const timer = setInterval(() => {
+                        if (ready()) { clearInterval(timer); resolve(true); }
+                    }, 200);
+                    const stop = (v) => { clearInterval(timer); resolve(v); };
                     const s = document.createElement('script');
                     s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-                    s.onload = () => resolve(true);
-                    s.onerror = () => resolve(false);
+                    s.onerror = () => stop(false);
                     document.head.appendChild(s);
-                    setTimeout(() => resolve(false), 15000);
+                    setTimeout(() => stop(ready()), 15000);
                 })"""
             )
         except Exception as exc:
@@ -395,26 +399,39 @@ def _click_cf_checkbox(page, frame_el=None):
 
 def get_turnstile_token(page, timeout=90):
     """渲染 Turnstile widget，按基座过盾逻辑等待/点击复选框直到拿到 token。"""
-    if not page.evaluate("() => !!(window.turnstile && window.turnstile.render)"):
+    rendered = False
+    for i in range(3):
+        try:
+            rendered = page.evaluate(
+                """(sitekey) => {
+                    if (!window.turnstile || typeof window.turnstile.render !== 'function') return false;
+                    window.__tsToken = null;
+                    const old = document.getElementById('renew-ts-widget');
+                    if (old) old.remove();
+                    const el = document.createElement('div');
+                    el.id = 'renew-ts-widget';
+                    el.style.cssText = 'position:fixed;left:20px;top:100px;z-index:99999;width:320px;height:80px;background:#fff';
+                    document.body.appendChild(el);
+                    window.turnstile.render(el, {
+                        sitekey: sitekey, theme: 'dark', appearance: 'always',
+                        callback: (t) => { window.__tsToken = t; }
+                    });
+                    return true;
+                }""",
+                SITEKEY,
+            )
+        except Exception as exc:
+            log(f"渲染 Turnstile widget 失败（第 {i + 1} 次）: {str(exc)[:120]}")
+            rendered = False
+        if rendered:
+            break
         if not inject_turnstile(page):
             log("Turnstile 脚本未就绪，无法渲染 widget")
             return None
-    page.evaluate(
-        """(sitekey) => {
-            window.__tsToken = null;
-            const old = document.getElementById('renew-ts-widget');
-            if (old) old.remove();
-            const el = document.createElement('div');
-            el.id = 'renew-ts-widget';
-            el.style.cssText = 'position:fixed;left:20px;top:100px;z-index:99999;width:320px;height:80px;background:#fff';
-            document.body.appendChild(el);
-            window.turnstile.render(el, {
-                sitekey: sitekey, theme: 'dark', appearance: 'always',
-                callback: (t) => { window.__tsToken = t; }
-            });
-        }""",
-        SITEKEY,
-    )
+        page.wait_for_timeout(1000)
+    if not rendered:
+        log("Turnstile widget 渲染失败")
+        return None
     start = time.time()
     last_click = 0
     clicks = 0
