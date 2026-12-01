@@ -2,7 +2,7 @@
 
 基于 [eooce/katabump-renew](https://github.com/eooce/katabump-renew) 基座适配：SeleniumBase `uc` 模式 + `uc_gui_click_captcha` 过 Cloudflare Turnstile。
 
-流程：登录 `https://coalbyte.com/en/login` → 关掉 "Platform Under Active Development" 公告弹窗 → 打开服务器详情页 → 点 `Renew Server` → 弹窗内过 Turnstile → 点 `Confirm Renewal` → 读页面提示推 TG。
+流程：登录 `https://coalbyte.com/en/login` → 关掉 "Platform Under Active Development" 公告弹窗 → 打开服务器详情页 → 点 `Renew Server (5 Days)` → 关闭点击带出的广告 popunder → 确认框内点 `Confirm Renewal` → 读 `GET /api/pelican/server` 的 `renewal.expiresAt` 硬校验 → 推 TG。
 
 ⚠️ 有 CF 盾（登录页 + 续期弹窗各一次），机房节点太脏容易过不了，建议用干净节点，如 [B2proxy 住宅代理](https://www.b2proxy.com/signup?code=0F5133)。
 

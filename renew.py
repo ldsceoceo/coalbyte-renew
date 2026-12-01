@@ -8,7 +8,9 @@ CoalByte 免费服务器自动续期
       → "Confirm Renewal"；页面还有 "Platform Under Active Development" 公告弹窗需要先关掉。
 """
 
+import json
 import os
+import re
 import time
 import subprocess
 import requests
@@ -362,8 +364,82 @@ def _goto_server_page(sb) -> bool:
         return False
 
     _dismiss_notice(sb)
+    try:
+        sb.execute_script(_NO_POPUP_JS)
+        print("🛡️ 已屏蔽 window.open 弹窗")
+    except Exception as e:
+        print(f"⚠️ 屏蔽弹窗失败: {e}")
     print(f"📄 当前页面: {sb.get_current_url()}")
     return True
+
+
+_NO_POPUP_JS = """
+(function(){
+    try {
+        window.open = function(){ return null; };
+        document.addEventListener('click', function(e){
+            var a = e.target && e.target.closest ? e.target.closest('a[target="_blank"]') : null;
+            if (a && a.href && !/coalbyte\\.com/.test(a.href)) { e.preventDefault(); }
+        }, true);
+    } catch (err) {}
+    return 'ok';
+})()
+"""
+
+_MODAL_CONFIRM_JS = """
+(function(){
+    var modal = document.querySelector('div.fixed.inset-0');
+    var scope = modal || document;
+    var btns = scope.querySelectorAll('button');
+    var best = null;
+    for (var i = 0; i < btns.length; i++) {
+        var t = (btns[i].innerText || '').trim();
+        if (t.toLowerCase().indexOf('confirm') >= 0) { best = btns[i]; }
+    }
+    if (!best && modal) {
+        var arr = modal.querySelectorAll('button');
+        if (arr.length) best = arr[arr.length - 1];
+    }
+    if (!best) return 'notfound';
+    if (best.disabled) return 'disabled';
+    best.scrollIntoView({block:'center'});
+    best.click();
+    return 'clicked:' + ((best.innerText || '').trim().slice(0, 30));
+})()
+"""
+
+_FETCH_RENEWAL_JS = """
+var cb = arguments[arguments.length - 1];
+var sid = arguments[0], email = arguments[1];
+fetch('/api/pelican/server?id=' + encodeURIComponent(sid) + '&email=' + encodeURIComponent(email))
+  .then(function(r){ return r.json(); })
+  .then(function(d){ cb(JSON.stringify(d && d.renewal ? d.renewal : d)); })
+  .catch(function(e){ cb('ERR:' + e); });
+"""
+
+
+def _server_id() -> str:
+    m = re.search(r"[?&]id=([0-9a-zA-Z_-]+)", SERVER_URL or "")
+    return m.group(1) if m else ""
+
+
+def _fetch_renewal(sb):
+    """同源 fetch /api/pelican/server 拿 renewal 字段（免鉴权，用于硬校验）"""
+    sid = _server_id()
+    if not sid:
+        return None
+    try:
+        raw = sb.execute_async_script(_FETCH_RENEWAL_JS, sid, EMAIL or "")
+    except Exception as e:
+        print(f"⚠️ 读取 renewal 失败: {e}")
+        return None
+    if not raw or raw.startswith("ERR:"):
+        print(f"⚠️ 读取 renewal 失败: {raw}")
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
 
 
 def _close_extra_pages(sb) -> int:
@@ -408,6 +484,7 @@ def _open_renew_modal(sb):
             try:
                 sb.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
                 time.sleep(0.8)
+                sb.execute_script(_NO_POPUP_JS)
                 btn.click()
                 clicked = True
                 print("🖱️ 已点击 Renew Server")
@@ -444,6 +521,15 @@ def _open_renew_modal(sb):
             print("✅ 续期确认框已弹出")
             return "modal"
         try:
+            if sb.execute_script(
+                "(function(){var m=document.querySelector('div.fixed.inset-0');"
+                "return !!(m && /confirm/i.test(m.innerText||''));})()"
+            ):
+                print("✅ 检测到 div.fixed.inset-0 确认框")
+                return "modal"
+        except Exception:
+            pass
+        try:
             if sb.execute_script(_EXISTS_JS):
                 print("✅ 页面内出现 Turnstile（无确认框，判定为直接提交）")
                 return "direct"
@@ -457,52 +543,75 @@ def _open_renew_modal(sb):
 
 
 def _confirm_renewal(sb) -> bool:
-    print("\n🔐 处理弹窗内人机验证...")
-    time.sleep(2)
+    print("\n🔐 检查确认框内人机验证...")
+    time.sleep(1)
+    has_ts = False
     try:
-        sb.execute_script(_EXPAND_JS)
+        has_ts = bool(sb.execute_script(_EXISTS_JS))
     except Exception:
         pass
 
-    verified = False
-    if sb.execute_script(_SOLVED_JS):
-        verified = True
-        print("✅ 弹窗内 Turnstile 已通过")
+    if has_ts:
+        try:
+            sb.execute_script(_EXPAND_JS)
+        except Exception:
+            pass
+        if not sb.execute_script(_SOLVED_JS):
+            print("🛡️ 检测到 Turnstile，开始过盾...")
+            if not handle_turnstile(sb):
+                print("⚠️ 人机验证未明确通过，仍尝试点击 Confirm Renewal...")
+        else:
+            print("✅ Turnstile 已通过")
     else:
-        verified = handle_turnstile(sb)
-
-    if not verified:
-        print("⚠️ 人机验证未明确通过，仍尝试点击 Confirm Renewal...")
+        print("ℹ️ 确认框中无 Turnstile，直接点击 Confirm Renewal")
 
     print("🖱️ 点击 Confirm Renewal...")
     deadline = time.time() + 45
     while time.time() < deadline:
         try:
-            btn = sb.find_element('button:contains("Confirm Renewal")', timeout=3)
+            res = sb.execute_script(_MODAL_CONFIRM_JS)
+        except Exception:
+            res = "notfound"
+        if isinstance(res, str) and res.startswith("clicked"):
+            print(f"🖱️ 已点击 {res.split(':', 1)[1]}")
+            time.sleep(8)
+            _close_extra_pages(sb)
+            return True
+        if res == "disabled":
+            print("⏳ Confirm 按钮暂不可点，等待...")
+
+        try:
+            btn = sb.find_element('button:contains("Confirm")', timeout=2)
         except Exception:
             btn = None
         if btn is not None:
             try:
                 if btn.get_attribute("disabled") is None and (btn.get_attribute("aria-disabled") or "").lower() != "true":
                     btn.click()
-                    print("🖱️ 已点击 Confirm Renewal")
+                    print("🖱️ 已原生点击 Confirm 按钮")
                     time.sleep(8)
+                    _close_extra_pages(sb)
                     return True
             except Exception:
                 pass
-        res = sb.execute_script(_CLICK_BY_TEXT_JS % "Confirm Renewal")
-        if res.startswith("clicked"):
-            print("🖱️ 已用 JS 点击 Confirm Renewal")
-            time.sleep(8)
-            return True
-        time.sleep(1)
+        _close_extra_pages(sb)
+        time.sleep(2)
 
     print("❌ 未找到可用的 Confirm Renewal 按钮")
     sb.save_screenshot("confirm_renewal_fail.png")
     return False
 
 
-def _check_renew_result(sb):
+def _expiry_of(renewal):
+    if not isinstance(renewal, dict):
+        return None
+    for k in ("expiresAt", "expires_at", "expires"):
+        if renewal.get(k):
+            return str(renewal[k])
+    return None
+
+
+def _check_renew_result(sb, before=None):
     print("\n📋 检查续期结果...")
     msg = ""
     for _ in range(4):
@@ -514,26 +623,57 @@ def _check_renew_result(sb):
             break
         time.sleep(2)
 
+    after_renewal = _fetch_renewal(sb)
+    after = _expiry_of(after_renewal)
+    can_renew = after_renewal.get("canRenew") if isinstance(after_renewal, dict) else None
+    print(f"🗓️  到期时间: 续期前={before} 续期后={after} canRenew={can_renew}")
+
+    extra = ""
+    if before and after and before != after:
+        extra = f"到期 {before} → {after}"
+    elif after:
+        extra = f"当前到期 {after}"
+    if msg:
+        extra = (extra + " | " + msg) if extra else msg
+
+    if before and after and before != after:
+        send_tg_message("✅", "续期成功", extra)
+        return
+    if can_renew is True:
+        send_tg_message("⚠️", "续期未生效（canRenew 仍为 true）", extra)
+        return
+    if can_renew is False and after == before:
+        send_tg_message("✅", "续期成功（canRenew 已置 false）", extra)
+        return
+
     if msg:
         low = msg.lower()
         print(f"📩 页面提示: {msg}")
         if any(kw in low for kw in ("renewed", "success", "extended", "已续期")):
-            send_tg_message("✅", "续期成功", msg)
+            send_tg_message("✅", "续期成功", extra)
         elif any(kw in low for kw in ("can't renew", "cannot renew", "unable", "too early", "not yet")):
-            send_tg_message("⏳", "未到续期时间", msg)
+            send_tg_message("⏳", "未到续期时间", extra)
         elif any(kw in low for kw in ("fail", "error", "invalid", "验证失败")):
-            send_tg_message("❌", "续期失败", msg)
+            send_tg_message("❌", "续期失败", extra)
         else:
-            send_tg_message("ℹ️", "续期操作已执行", msg)
+            send_tg_message("ℹ️", "续期操作已执行", extra)
     else:
-        print("ℹ️ 未检测到明确提示框，可能续期操作未生效")
+        print("ℹ️ 未检测到明确提示，且 API 无法确认结果")
         print(f"  当前 URL: {sb.get_current_url()}")
         sb.save_screenshot("renew_result_unknown.png")
-        send_tg_message("ℹ️", "续期操作已执行", "未检测到明确提示")
+        send_tg_message("ℹ️", "续期操作已执行", extra or "未检测到明确提示")
 
 
 def renew_server(sb):
     if not _goto_server_page(sb):
+        return
+
+    before_renewal = _fetch_renewal(sb)
+    before = _expiry_of(before_renewal)
+    print(f"🗓️  续期前到期时间: {before or '未知'}")
+    if isinstance(before_renewal, dict) and before_renewal.get("canRenew") is False:
+        print("ℹ️ canRenew=false，平台判定当前不可续期")
+        send_tg_message("⏳", "未到续期时间", f"canRenew=false，到期 {before}")
         return
 
     state = _open_renew_modal(sb)
@@ -555,7 +695,7 @@ def renew_server(sb):
         except Exception:
             pass
 
-    _check_renew_result(sb)
+    _check_renew_result(sb, before=before)
 
 
 #  脚本执行入口 (可选代理)
