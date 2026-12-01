@@ -923,7 +923,19 @@ def _click_confirm_renewal(page, timeout=45):
 
 def renew_via_ui(page, sid, old_due=None):
     """Renew through the site modal: click Renew Server, solve the interactive Turnstile, confirm, verify expiresAt."""
-    page.goto(SERVER_PAGE.format(sid=sid), wait_until="domcontentloaded", timeout=60000)
+    last_exc = None
+    for attempt in range(1, 4):
+        try:
+            page.goto(SERVER_PAGE.format(sid=sid), wait_until="domcontentloaded", timeout=60000)
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            log(f"server page open failed ({attempt}/3): {str(exc)[:120]}")
+            if attempt < 3:
+                page.wait_for_timeout(3000)
+    if last_exc is not None:
+        return False, f"server page unreachable: {last_exc}"
     handle_cloudflare(page, timeout=120)
     page.wait_for_timeout(3000)
     if not _click_renew_button(page):
@@ -963,8 +975,10 @@ def renew_service(page, sid, old_due=None):
             if ok:
                 return True, detail
             log(f"UI renewal path failed: {detail}")
+            return False, detail
         except Exception as exc:
             log(f"UI renewal path error: {exc}")
+            return False, str(exc)
     try:
         if not load_turnstile_api(page):
             return False, "Turnstile api.js 加载失败"
@@ -1112,7 +1126,7 @@ def run_renewals(p, proxy, due, servers):
             else:
                 results.append(("fail", sid, old_due, detail))
                 log(f"❌ [{sid}] 续期失败: {detail}")
-        return True, results
+        return any(r[0] == "ok" for r in results), results
     except Exception as e:
         log(f"❌ 通道 {label} 执行异常: {e}")
         return False, results
