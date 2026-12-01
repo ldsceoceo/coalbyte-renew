@@ -708,7 +708,7 @@ def supabase_refresh(refresh_token):
     """refresh_token 换 access_token；Supabase 会轮换 refresh，需回写"""
     url, key = supabase_conf()
     if not key:
-        log("⚠️ 缺少 Supabase anon key，免登录不可用（配 COAL_SUPABASE_ANON_KEY 或 --init）")
+        log("⚠️ 缺少 Supabase anon key，免登录不可用（配 COAL_SUPABASE_ANON_KEY 或补 .coal_meta.json）")
         return None
     try:
         resp = requests.post(

@@ -43,7 +43,7 @@ CoalByte 免费服务器自动续期。骨架、过盾逻辑以 `eooce/Auto-Rene
 
 本脚本仅供学习交流，使用需遵守 CoalByte 服务条款，风险自负。
 
-## Supabase 免登录 + API 直调（合并自 renew.py）
+## Supabase 免登录 + API 直调
 
 `app.py` 现在有三种入口，按优先级自动选择：
 
@@ -63,10 +63,11 @@ CoalByte 免费服务器自动续期。骨架、过盾逻辑以 `eooce/Auto-Rene
 门控新增 `renewal.canRenew`：平台返回 `false` 直接跳过（`api_can_renew()`）。
 
 `supabase_conf()` 需要 anon key，来源优先级：`COAL_SUPABASE_ANON_KEY` 环境变量 → `.coal_meta.json`。
-后者是公开参数缓存（supabase url / anon key / turnstile sitekey），可用 `python renew.py --init` 生成或直接提交到仓库：
+后者是公开参数缓存（supabase url / anon key / turnstile sitekey），已随仓库提交，无需重新生成：
 
-```bash
-python renew.py --init   # 生成 .coal_meta.json（公开参数，可入库）
+```json
+// .coal_meta.json
+{"supabase_url": "...", "supabase_anon_key": "...", "turnstile_sitekey": "..."}
 ```
 
-`renew.py` 保留为纯 API 版（不依赖浏览器做登录态/自动化的场景、或单一服务器快速续期）。
+anon key 轮换时，优先配环境变量 `COAL_SUPABASE_ANON_KEY`，或直接改 `.coal_meta.json`。
