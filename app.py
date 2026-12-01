@@ -90,49 +90,31 @@ def build_proxies():
     return None
 
 
-def probe_proxy(timeout=20, retries=3):
-    """通过代理访问 Cloudflare 轻量接口，判断代理节点是否可用。"""
-    for i in range(1, retries + 1):
-        try:
-            resp = cffi_requests.get(
-                "https://www.cloudflare.com/cdn-cgi/trace",
-                proxies=build_proxies(),
-                impersonate="chrome",
-                timeout=timeout,
-            )
-            if resp.status_code < 500:
-                return True
-            log(f"代理探测异常状态（第 {i}/{retries} 次）: HTTP {resp.status_code}")
-        except Exception as exc:
-            log(f"代理探测失败（第 {i}/{retries} 次）: {str(exc)[:120]}")
-        if i < retries:
-            time.sleep(3)
-    return False
-
-
 def open_browser(p):
     """启动浏览器，返回 (browser, page)。优先 patchright（反检测内核），未安装则退回原生 playwright。"""
     proxy_arg = {"server": PROXY_SERVER} if USE_PROXY else None
+    launch_args = ["--disable-infobars", "--disable-quic"]
     if USING_PATCHRIGHT:
         browser = p.chromium.launch(
             channel="chrome",
             headless=False,
-            args=["--disable-infobars"],
+            args=launch_args,
             proxy=proxy_arg,
         )
-        ctx = browser.new_context(viewport=None, proxy=proxy_arg)
+        ctx = browser.new_context(viewport=None, proxy=proxy_arg, bypass_csp=True)
         page = ctx.new_page()
         return browser, page
     log("⚠️ 未安装 patchright（建议 pip install patchright），退回原生 playwright，过 Cloudflare 能力较弱")
     browser = p.chromium.launch(
         channel="chrome",
         headless=False,
-        args=["--no-sandbox", "--disable-blink-features=AutomationControlled", "--disable-infobars"],
+        args=launch_args + ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
     )
     ctx = browser.new_context(
         viewport={"width": 1920, "height": 1080},
         user_agent=DEFAULT_UA,
         proxy=proxy_arg,
+        bypass_csp=True,
     )
     page = ctx.new_page()
     page.add_init_script(STEALTH_JS)
@@ -158,7 +140,7 @@ def get_current_ip():
     try:
         resp = cffi_requests.get(
             "https://api.ip.sb/ip", timeout=15,
-            impersonate="chrome", proxies=build_proxies(),
+            impersonate="chrome", proxies=None,
         )
         if resp.status_code == 200 and resp.text.strip():
             return resp.text.strip()
@@ -187,7 +169,7 @@ def send_tg(status, old_due, new_due, current_ip=None):
         resp = cffi_requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
             json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
-            timeout=15, impersonate="chrome", proxies=build_proxies(),
+            timeout=15, impersonate="chrome", proxies=None,
         )
         if resp.status_code == 200:
             log("✅ TG 通知发送成功")
@@ -246,10 +228,9 @@ def fetch_server(sid, timeout=25):
     """GET 状态查询（已无续期副作用）。代理失败时自动回退直连。返回 (expires, remaining, 通道)。"""
     url = f"{BASE_URL}/api/pelican/server"
     headers = {"Accept": "application/json", "Referer": f"{BASE_URL}/en/dashboard"}
-    attempts = []
-    if USE_PROXY:
+    attempts = [("直连", None)]
+    if IS_PROXY:
         attempts.append(("代理", build_proxies()))
-    attempts.append(("直连", None))
     for label, proxies in attempts:
         try:
             resp = cffi_requests.get(
@@ -261,8 +242,6 @@ def fetch_server(sid, timeout=25):
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:120]}")
             data = resp.json()
             renewal = (data.get("server") or {}).get("renewal") or {}
-            if label == "直连" and USE_PROXY:
-                log(f"[{sid}] 预检改走直连（浏览器通道保持不变）")
             return renewal.get("expiresAt"), renewal.get("remainingSeconds"), label
         except Exception as exc:
             log(f"[{sid}] 预检失败（{label}）: {str(exc)[:140]}")
@@ -288,6 +267,7 @@ def open_browser_and_goto(p, url):
     """启动浏览器并打开页面；代理通道打不开时自动回退直连重开。"""
     global USE_PROXY
     browser, page = open_browser(p)
+    attach_net_log(page)
     try:
         goto_with_retry(page, url, retries=2)
         return browser, page
@@ -301,8 +281,41 @@ def open_browser_and_goto(p, url):
             pass
         USE_PROXY = False
         browser, page = open_browser(p)
+        attach_net_log(page)
         goto_with_retry(page, url, retries=3)
         return browser, page
+
+
+def _inject_api_js_inline(page):
+    """用浏览器上下文直接下载 api.js 并内联注入，绕过脚本标签加载/CSP 限制。"""
+    try:
+        resp = page.context.request.get(
+            "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit",
+            timeout=25000,
+        )
+        if not resp.ok:
+            log(f"内联注入 api.js 下载失败: HTTP {resp.status}")
+            return False
+        js = resp.text()
+        log(f"内联注入 api.js 成功，{len(js)} 字符")
+        page.add_script_tag(content=js)
+        page.wait_for_timeout(1500)
+        return bool(page.evaluate("() => !!(window.turnstile && typeof window.turnstile.render === 'function')"))
+    except Exception as exc:
+        log(f"内联注入 api.js 异常: {str(exc)[:140]}")
+        return False
+
+
+def attach_net_log(page):
+    """记录 Turnstile 相关请求失败，便于定位网络阻塞。"""
+    def _on_fail(req):
+        url = req.url or ""
+        if "challenges.cloudflare.com" in url or "turnstile" in url:
+            log(f"网络失败 {req.failure} {url[:100]}")
+    try:
+        page.on("requestfailed", _on_fail)
+    except Exception:
+        pass
 
 
 def inject_turnstile(page, retries=3):
@@ -330,6 +343,8 @@ def inject_turnstile(page, retries=3):
         if ok:
             return True
         log(f"Turnstile 脚本加载失败（第 {attempt}/{retries} 次），3s 后重试")
+        if attempt >= 2 and _inject_api_js_inline(page):
+            return True
         page.wait_for_timeout(3000)
     return False
 
@@ -535,12 +550,8 @@ def main():
     state = load_state()
     servers = state["servers"]
 
-    global USE_PROXY
     if IS_PROXY:
-        if probe_proxy():
-            log(f"代理可用 {PROXY_SERVER}")
-        else:
-            log("代理探测未通过，仍按代理启动浏览器（打开失败再回退直连）")
+        log(f"浏览器使用代理 {PROXY_SERVER}（HTTP 预检走直连）")
 
     due = []
     for sid in SERVER_IDS:
