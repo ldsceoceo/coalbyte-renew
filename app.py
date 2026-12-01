@@ -687,7 +687,7 @@ def _wait_token(page, timeout=20):
 
 
 def login_with_password(page, retries=2):
-    """Email + password login, same skeleton as the eooce base script."""
+    """账密登录（与 eooce 基座同一骨架）。"""
     for attempt in range(1, retries + 1):
         try:
             page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
@@ -714,7 +714,7 @@ def login_with_password(page, retries=2):
             start = time.time()
             while time.time() - start < 90:
                 if "/en/login" not in page.url:
-                    log(f"Login navigated to {page.url}")
+                    log(f"✅ 登录后已跳转: {page.url}")
                     return True
                 try:
                     if _is_security_check_page(page) or _has_interstitial_iframe(page):
@@ -722,9 +722,9 @@ def login_with_password(page, retries=2):
                 except Exception:
                     pass
                 page.wait_for_timeout(1000)
-            log(f"Login attempt {attempt} did not leave the login page")
+            log(f"⚠️ 登录尝试（第 {attempt} 次）未能离开登录页")
         except Exception as exc:
-            log(f"Login error (attempt {attempt}): {exc}")
+            log(f"⚠️ 登录异常（第 {attempt} 次）: {exc}")
         if attempt < retries:
             page.wait_for_timeout(3000)
     return False
@@ -758,9 +758,19 @@ def _clear_overlays(page):
                 return 'blocked:' + name + ' removed:' + removed;
             }"""
         )
-        log(f"overlay check: {res}")
+        if res == "clear":
+            log("🗺️ 续期按钮上方无遮挡")
+        elif res == "no-button":
+            log("❓ 页面上未找到续期按钮")
+        else:
+            name = res.split("blocked:")[1].split(" removed:")[0] if "blocked:" in res else "?"
+            removed = res.split("removed:")[-1] if "removed:" in res else "0"
+            if removed != "0":
+                log(f"🧹 已移除按钮遮挡（{name}），共 {removed} 层")
+            else:
+                log(f"⚠️ 续期按钮被遮挡且未能移除（{name}），将改用 JS/强制点击")
     except Exception as exc:
-        log(f"overlay check failed: {str(exc)[:100]}")
+        log(f"⚠️ 按钮遮挡检测失败: {str(exc)[:100]}")
 
 
 def _click_renew_button(page, mode="normal", timeout=20):
@@ -780,7 +790,7 @@ def _click_renew_button(page, mode="normal", timeout=20):
             if not logged:
                 try:
                     log(
-                        "renew button: count=%s visible=%s enabled=%s aria=%s mode=%s"
+                        "🔎 续期按钮状态: 数量=%s 可见=%s 可点=%s aria=%s 模式=%s"
                         % (
                             count,
                             btn.is_visible(),
@@ -809,10 +819,10 @@ def _click_renew_button(page, mode="normal", timeout=20):
                     )
                 else:
                     btn.click(timeout=4000, force=True)
-                log(f"Clicked Renew Server button ({mode})")
+                log(f"🖱️ 已点击续期按钮（{mode}）")
                 return True
             except Exception as exc:
-                log(f"renew click {mode} failed: {str(exc)[:110]}")
+                log(f"⚠️ 续期按钮点击（{mode}）失败: {str(exc)[:110]}")
         page.wait_for_timeout(1500)
     return False
 
@@ -831,9 +841,9 @@ def _page_diag(page):
             })""",
             f"sb-{SUPABASE_REF}-auth-token",
         )
-        log(f"diag: {json.dumps(info, ensure_ascii=False)[:900]}")
+        log(f"🔍 页面诊断: {json.dumps(info, ensure_ascii=False)[:900]}")
     except Exception as exc:
-        log(f"diag failed: {exc}")
+        log(f"⚠️ 页面诊断失败: {exc}")
 
 
 def _modal_ready(page, timeout=30):
@@ -869,7 +879,7 @@ def _click_confirm_renewal(page, timeout=45):
                 aria = (btn.get_attribute("aria-disabled") or "").lower()
                 if disabled is None and aria != "true":
                     btn.click(timeout=5000)
-                    log("Clicked Confirm Renewal")
+                    log("🖱️ 已点击 Confirm Renewal")
                     return True
         except Exception:
             pass
@@ -878,20 +888,24 @@ def _click_confirm_renewal(page, timeout=45):
 
 
 def _close_extra_pages(page):
-    """Close ad popunder tabs opened by the invisible overlay clicks."""
+    """关闭隐形广告层点击带出的 popunder 标签页。"""
+    closed = 0
     try:
         for other in list(page.context.pages):
             if other is not page:
                 try:
                     other.close()
+                    closed += 1
                 except Exception:
                     pass
     except Exception:
         pass
+    if closed:
+        log(f"🚪 已关闭 {closed} 个广告弹窗标签页")
 
 
 def _unblock_point(page, x, y, tries=6):
-    """Neutralize invisible full-screen ad layers that swallow the click."""
+    """清理压在点击坐标上的可疑隐形广告层；正常内容与弹窗本体一律不动。"""
     removed = 0
     for _ in range(tries):
         info = page.evaluate(
@@ -899,7 +913,21 @@ def _unblock_point(page, x, y, tries=6):
                 const el = document.elementFromPoint(pt[0], pt[1]);
                 if (!el) return {done: true};
                 if (el.tagName === 'IFRAME' || el.closest('iframe')) return {done: true};
+                // 元素内部包含 CF 挑战 iframe，或位于弹窗内：过盾本体，绝不能动
+                if (el.querySelector('iframe[src*="challenges.cloudflare.com"]')) return {done: true};
+                if (el.closest('[role="dialog"], .modal, [aria-modal="true"]')) {
+                    return {done: true, safe: 'modal'};
+                }
                 const cs = getComputedStyle(el);
+                // 只有 fixed/absolute 且高 z-index 或透明的元素才算可疑广告层
+                const suspicious =
+                    (cs.position === 'fixed' || cs.position === 'absolute') &&
+                    (parseInt(cs.zIndex) >= 1000 || cs.opacity === '0' ||
+                     cs.visibility === 'hidden');
+                if (!suspicious) {
+                    return {done: true,
+                            safe: el.tagName + '.' + String(el.className || '').slice(0, 40)};
+                }
                 return {
                     done: false,
                     tag: el.tagName,
@@ -912,9 +940,11 @@ def _unblock_point(page, x, y, tries=6):
         )
         if not info or info.get("done"):
             if removed:
-                log(f"click point unblocked after {removed} removal(s)")
+                log(f"🧹 已清除 {removed} 层广告遮挡，点击坐标畅通")
+            elif info and info.get("safe") and info.get("safe") != "modal":
+                log(f"🗺️ 坐标覆盖为正常内容（{info['safe']}），跳过清理")
             return True
-        log(f"point blocked by {info.get('tag')}.{info.get('cls')} z={info.get('z')} pos={info.get('pos')}")
+        log(f"🧹 清除广告遮挡层: {info.get('tag')}.{info.get('cls')} z={info.get('z')}")
         page.evaluate(
             """(pt) => {
                 const el = document.elementFromPoint(pt[0], pt[1]);
@@ -959,7 +989,7 @@ def _ts_coords(page):
         }"""
         )
     except Exception as exc:
-        log(f"ts coords js failed: {exc}")
+        log(f"📐 页面内定位验证组件失败: {exc}")
         coords = None
     if coords:
         return coords
@@ -970,13 +1000,13 @@ def _ts_coords(page):
             el = frame.frame_element()
             box = el.bounding_box()
             if box and box["width"] > 50 and box["height"] > 20:
-                log(f"ts coords via frame element ({frame.url[:60]})")
+                log(f"📐 通过 iframe 边框定位验证组件 ({(frame.url or '')[:60]})")
                 return {
                     "cx": int(box["x"] + 30),
                     "cy": int(box["y"] + box["height"] / 2),
                 }
     except Exception as exc:
-        log(f"ts coords frame fallback failed: {exc}")
+        log(f"📐 iframe 定位验证组件失败: {exc}")
     return None
 
 
@@ -1009,18 +1039,31 @@ def _screen_click(page, cx, cy):
     ax = cx + int(metrics.get("sx") or 0)
     ay = cy + int(metrics.get("sy") or 0) + (int(metrics.get("oh") or 0) - int(metrics.get("ih") or 0))
     if os.name == "nt":
-        log("xdotool unavailable on windows")
+        log("🖱️ Windows 环境无 xdotool，跳过 OS 级点击")
         return False
     _activate_window()
     try:
-        subprocess.run(["xdotool", "mousemove", "--sync", str(ax), str(ay)],
-                       timeout=3, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
+        moved = subprocess.run(
+            ["xdotool", "mousemove", "--sync", str(ax), str(ay)],
+            timeout=3, stderr=subprocess.DEVNULL,
+        )
+        if moved.returncode != 0:
+            raise RuntimeError("mousemove --sync 失败")
+    except Exception:
+        # --sync 在窗口焦点被广告弹窗抢走时会阻塞超时，退化为不带同步的移动
+        try:
+            subprocess.run(["xdotool", "mousemove", str(ax), str(ay)],
+                           timeout=3, stderr=subprocess.DEVNULL)
+            time.sleep(0.3)
+        except Exception as exc:
+            log(f"🖱️ xdotool 移动鼠标失败: {exc}")
+            return False
+    try:
         subprocess.run(["xdotool", "click", "1"], timeout=3, stderr=subprocess.DEVNULL)
-        log(f"xdotool click at ({ax},{ay})")
+        log(f"🖱️ OS 级点击 ({ax},{ay})")
         return True
     except Exception as exc:
-        log(f"xdotool click failed: {exc}")
+        log(f"🖱️ xdotool 点击失败: {exc}")
         return False
 
 
@@ -1032,7 +1075,7 @@ def solve_turnstile_os(page, timeout=150, first_wait=8):
     clicks = 0
     while time.time() < deadline:
         if _get_turnstile_token(page):
-            log("Turnstile token ready")
+            log("✅ 已取得 Turnstile token")
             return True
         if time.time() >= next_click:
             clicks += 1
@@ -1040,17 +1083,17 @@ def solve_turnstile_os(page, timeout=150, first_wait=8):
             try:
                 coords = _ts_coords(page)
             except Exception as exc:
-                log(f"turnstile coords error: {exc}")
+                log(f"📐 定位验证组件异常: {exc}")
             if coords:
                 _unblock_point(page, coords["cx"], coords["cy"])
                 _screen_click(page, coords["cx"], coords["cy"])
-                log(f"clicked turnstile ({clicks})")
+                log(f"🖱️ 第 {clicks} 次点击 Turnstile")
             else:
-                log(f"turnstile coords not found ({clicks})")
+                log(f"👁️ 暂未定位到 Turnstile 组件（第 {clicks} 次探测）")
                 if clicks == 1:
                     try:
                         for fr in page.frames:
-                            log(f"frame url: {(fr.url or '')[:90]}")
+                            log(f"🪟 当前 frame: {(fr.url or '')[:90]}")
                     except Exception:
                         pass
             next_click = time.time() + 10 + random.uniform(0, 3)
@@ -1059,7 +1102,7 @@ def solve_turnstile_os(page, timeout=150, first_wait=8):
 
 
 def renew_via_ui(page, sid, old_due=None):
-    """Renew through the site modal: click Renew Server, solve the interactive Turnstile, confirm, verify expiresAt."""
+    """走站点弹窗续期：点 Renew Server → 过交互 Turnstile → 确认 → 验收 expiresAt。"""
     last_exc = None
     for attempt in range(1, 4):
         try:
@@ -1068,27 +1111,22 @@ def renew_via_ui(page, sid, old_due=None):
             break
         except Exception as exc:
             last_exc = exc
-            log(f"server page open failed ({attempt}/3): {str(exc)[:120]}")
+            log(f"⚠️ 服务器页打开失败（{attempt}/3）: {str(exc)[:120]}")
             if attempt < 3:
                 page.wait_for_timeout(3000)
     if last_exc is not None:
-        return False, f"server page unreachable: {last_exc}"
+        return False, f"服务器页无法访问: {last_exc}"
     handle_cloudflare(page, timeout=120)
     page.wait_for_timeout(3000)
     modal_ok = False
     for mode in ("normal", "js", "force"):
         if not _click_renew_button(page, mode=mode):
             continue
-        for other in list(page.context.pages):
-            if other is not page:
-                try:
-                    other.close()
-                except Exception:
-                    pass
+        _close_extra_pages(page)
         if _modal_ready(page, timeout=40):
             modal_ok = True
             break
-        log(f"modal not shown after {mode} click, retrying")
+        log(f"⚠️ 点击（{mode}）后弹窗未出现，重试")
         page.wait_for_timeout(2000)
     if not modal_ok:
         _page_diag(page)
@@ -1103,16 +1141,16 @@ def renew_via_ui(page, sid, old_due=None):
         page.wait_for_timeout(2000)
     _close_extra_pages(page)
     if not solve_turnstile_os(page, timeout=150):
-        log(f"turnstile not passed ({_ts_debug(page)})")
+        log(f"⚠️ Turnstile 未通过（{_ts_debug(page)}）")
     _close_extra_pages(page)
     if not _click_confirm_renewal(page):
-        return False, "Confirm Renewal stayed disabled"
+        return False, "Confirm Renewal 按钮始终为禁用状态"
     for _ in range(20):
         page.wait_for_timeout(3000)
         new_due, _remaining = api_precheck(sid)
         if new_due and new_due != old_due:
             return True, {"expiresAt": new_due}
-    return False, "Confirm clicked but expiresAt unchanged"
+    return False, "已点击确认但到期时间未变化"
 
 
 def renew_service(page, sid, old_due=None):
@@ -1123,10 +1161,10 @@ def renew_service(page, sid, old_due=None):
             ok, detail = renew_via_ui(page, sid, old_due)
             if ok:
                 return True, detail
-            log(f"UI renewal path failed: {detail}")
+            log(f"⚠️ 弹窗续期路径失败: {detail}")
             return False, detail
         except Exception as exc:
-            log(f"UI renewal path error: {exc}")
+            log(f"⚠️ 弹窗续期路径异常: {exc}")
             return False, str(exc)
     try:
         if not load_turnstile_api(page):
