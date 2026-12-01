@@ -149,6 +149,8 @@ def _get_turnstile_token(page):
                         let t = null;
                         try { t = window.turnstile.getResponse(); } catch (e) {}
                         if (t && t.length > 30) return t;
+                        try { t = window.turnstile.getResponse(window.__tsWidgetId); } catch (e) {}
+                        if (t && t.length > 30) return t;
                         for (let i = 0; i < 5; i++) {
                             try { t = window.turnstile.getResponse(String(i)); } catch (e) { t = null; }
                             if (t && t.length > 30) return t;
@@ -367,6 +369,7 @@ def solve_modal_turnstile(page, timeout=90):
     last_click = 0
     clicks = 0
     no_frame_seconds = 0
+    warned_no_token = False
     while time.time() - start < timeout:
         if _get_turnstile_token(page):
             log("✅ Turnstile 验证通过！")
@@ -385,9 +388,12 @@ def solve_modal_turnstile(page, timeout=90):
         no_frame_seconds = 0
         if clicks > 0 and time.time() - last_click > 4 and not _cf_checkbox_visible(page):
             time.sleep(2)
-            if not _cf_checkbox_visible(page):
-                log("✅ Turnstile 复选框已消失，视为验证通过！")
+            if _get_turnstile_token(page):
+                log("✅ Turnstile 验证通过！")
                 return True
+            if not warned_no_token:
+                log(f"⚠️ 复选框已消失但未取到 token，继续等待（{_ts_debug(page)}）")
+                warned_no_token = True
         if time.time() - last_click > 6 and _cf_checkbox_visible(page):
             log(f"🖱️ 点击 Turnstile 复选框（第 {clicks + 1} 次）...")
             if _click_cf_checkbox(page, frames[-1]):
@@ -501,6 +507,26 @@ def _wait_turnstile(page, timeout):
             return True
         time.sleep(1)
     return _turnstile_ready(page)
+
+
+def _ts_debug(page):
+    """Turnstile 当前状态摘要（错误码 / 组件 / 帧数），用于诊断 token 取不到的原因"""
+    try:
+        info = page.evaluate(
+            """() => ({
+                err: window.__tsError || null,
+                token: (window.__tsToken || '').length,
+                widget: window.__tsWidgetId === undefined ? 'none' : String(window.__tsWidgetId),
+                ts: typeof window.turnstile
+            })"""
+        )
+    except Exception as e:
+        info = {"eval_error": str(e)[:80]}
+    try:
+        info["frames"] = len([f for f in page.frames if "challenges.cloudflare.com" in (f.url or "")])
+    except Exception:
+        pass
+    return info
 
 
 def _turnstile_state(page):
@@ -699,6 +725,17 @@ def renew_in_page(page, sid, token):
     return res.get("status"), (res.get("data") or {})
 
 
+def _wait_token(page, timeout=20):
+    """轮询等待 Turnstile token 生成"""
+    deadline = time.time() + max(1, timeout)
+    while time.time() < deadline:
+        token = _get_turnstile_token(page)
+        if token:
+            return token
+        time.sleep(1)
+    return _get_turnstile_token(page)
+
+
 def renew_service(page, sid):
     """完成 Turnstile 验证并提交续期，返回 (是否成功, 数据或错误信息)"""
     msg = "未知错误"
@@ -709,17 +746,17 @@ def renew_service(page, sid):
             return False, "Turnstile 组件渲染失败"
 
         if not solve_modal_turnstile(page, timeout=150):
-            return False, "Turnstile 验证超时"
+            return False, f"Turnstile 验证超时（{_ts_debug(page)}）"
 
+        token = _wait_token(page, 20)
         for attempt in range(1, 3):
-            token = _get_turnstile_token(page)
             if not token:
-                log("⚠️ 未读取到 token，重新渲染并再做一次验证...")
+                log(f"⚠️ 未读取到 token，重新渲染并再做一次验证（{_ts_debug(page)}）")
                 render_turnstile_widget(page)
                 solve_modal_turnstile(page, timeout=90)
-                token = _get_turnstile_token(page)
+                token = _wait_token(page, 20)
             if not token:
-                return False, "Turnstile token 读取失败"
+                return False, f"Turnstile token 读取失败（{_ts_debug(page)}）"
 
             log(f"🔑 已取得 Turnstile token（{len(token)} 字符），提交续期...")
             status, data = renew_in_page(page, sid, token)
