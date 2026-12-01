@@ -61,18 +61,27 @@ jobs:
 
       - name: 更新时间戳
         if: always()
+        continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          git add time.txt
-          if git diff --cached --quiet; then
-            echo "No need to commit"
-          else
+          for i in 1 2 3; do
+            git fetch origin main
+            git reset --soft origin/main
+            echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
+            git add time.txt
+            if git diff --cached --quiet; then
+              echo "No need to commit"
+              break
+            fi
             git commit -m "time: Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            git pull --rebase origin main || true
-            git push origin main
-          fi
+            if git push origin main; then
+              echo "pushed (attempt $i)"
+              break
+            fi
+            echo "push 失败，5 秒后重试（$i/3）"
+            sleep 5
+          done
 
       - name: 清理旧的工作流运行记录
         if: always()

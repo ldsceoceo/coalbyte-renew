@@ -477,7 +477,7 @@ _MODAL_CONFIRM_JS = """
 
 _FETCH_RENEWAL_JS = """
 var cb = arguments[arguments.length - 1];
-var sid = arguments[0], email = arguments[1];
+var sid = %s, email = %s;
 fetch('/api/pelican/server?id=' + encodeURIComponent(sid) + '&email=' + encodeURIComponent(email))
   .then(function(r){ return r.json(); })
   .then(function(d){ cb(JSON.stringify(d && d.renewal ? d.renewal : d)); })
@@ -562,18 +562,20 @@ _POINT_CHECK_JS = """
 """
 
 _CLICK_AT_POINT_JS = """
-(function(x, y){
+(function(){
+    var x = %d, y = %d;
     var el = document.elementFromPoint(x, y);
     if (!el) return 'no-element';
     var btn = el.closest ? el.closest('button') : null;
     if (!btn) return 'no-button-at-point';
     btn.click();
     return 'clicked:' + ((btn.innerText || '').trim().slice(0, 30));
-})"""
+})()"""
 
 
 _REMOVE_BLOCKER_JS = """
-(function(x, y){
+(function(){
+    var x = %d, y = %d;
     var el = document.elementFromPoint(x, y);
     if (!el) return 'none';
     var cur = el, target = null;
@@ -590,7 +592,7 @@ _REMOVE_BLOCKER_JS = """
         if (target.parentNode) { target.parentNode.removeChild(target); return 'removed:' + desc; }
     } catch (e) {}
     return 'fail';
-})"""
+})()"""
 
 
 _SWITCH_OVERVIEW_JS = """
@@ -684,7 +686,9 @@ def _ensure_clickable(sb, label: str, tries: int = 20) -> bool:
             missing = 0
         if reason.startswith("blocked-by") and last.get("x") is not None:
             try:
-                res = sb.execute_script(_REMOVE_BLOCKER_JS, last.get("x"), last.get("y"))
+                res = sb.execute_script(
+                    _REMOVE_BLOCKER_JS % (int(last.get("x")), int(last.get("y")))
+                )
                 print(f"🧨 定点清除遮挡: {res}")
             except Exception as e:
                 print(f"⚠️ 定点清除失败: {e}")
@@ -705,10 +709,16 @@ def _fetch_renewal(sb):
     sid = _server_id()
     if not sid:
         return None
-    try:
-        raw = sb.driver.execute_async_script(_FETCH_RENEWAL_JS, sid, EMAIL or "")
-    except Exception as e:
-        print(f"⚠️ 读取 renewal 失败: {e}")
+    raw = None
+    for attempt in range(3):
+        try:
+            script = _FETCH_RENEWAL_JS % (json.dumps(sid), json.dumps(EMAIL or ""))
+            raw = sb.driver.execute_async_script(script)
+            break
+        except Exception as e:
+            print(f"⚠️ 读取 renewal 失败（第 {attempt+1} 次）: {e}")
+            time.sleep(2)
+    if raw is None:
         return None
     if not raw or raw.startswith("ERR:"):
         print(f"⚠️ 读取 renewal 失败: {raw}")
@@ -753,7 +763,9 @@ def _click_verified(sb, label: str, tries: int = 8) -> bool:
             continue
         try:
             info = sb.execute_script(_POINT_CHECK_JS % label) or {}
-            res = sb.execute_script(_CLICK_AT_POINT_JS, info.get("x", 0), info.get("y", 0))
+            res = sb.execute_script(
+                _CLICK_AT_POINT_JS % (int(info.get("x") or 0), int(info.get("y") or 0))
+            )
             print(f"🖱️ 坐标点击结果: {res}")
             if isinstance(res, str) and res.startswith("clicked"):
                 return True
