@@ -409,9 +409,9 @@ def solve_modal_turnstile(page, timeout=90):
     return False
 
 
-def open_browser(p):
+def open_browser(p, proxy_server=None):
     """启动浏览器，返回 (browser, page)。优先 patchright（反检测内核），未安装则退回原生 playwright。"""
-    proxy_arg = {"server": PROXY_SERVER} if IS_PROXY else None
+    proxy_arg = {"server": proxy_server} if proxy_server else None
     if USING_PATCHRIGHT:
         browser = p.chromium.launch(
             channel="chrome",
@@ -469,7 +469,19 @@ def _turnstile_ready(page):
         return False
 
 
-def load_turnstile_api(page, timeout=40):
+def proxy_candidates():
+    """浏览器通道候选：http 形式优先（sing-box mixed 入站），再 socks5，最后直连。"""
+    if not IS_PROXY:
+        return [None]
+    cands = []
+    http_form = re.sub(r"^socks5h?://", "http://", PROXY_SERVER)
+    for c in (http_form, PROXY_SERVER, None):
+        if c not in cands:
+            cands.append(c)
+    return cands
+
+
+def load_turnstile_api(page, timeout=25):
     """加载 Turnstile api.js：先脚本标签，超时后用上下文请求下载并内联注入。"""
     if _turnstile_ready(page):
         return True
@@ -495,18 +507,34 @@ def load_turnstile_api(page, timeout=40):
             return True
         time.sleep(1)
 
-    log("⚠️ Turnstile 脚本标签加载失败，尝试内联注入...")
+    log("⚠️ Turnstile 脚本标签加载失败，改用同源转发注入...")
     try:
         resp = page.context.request.get(TURNSTILE_API, timeout=30000)
         if resp.ok:
-            page.add_script_tag(content=resp.text())
-            time.sleep(2)
+            js = resp.text()
+            page.route(
+                "**/__turnstile_api.js",
+                lambda route: route.fulfill(
+                    status=200, content_type="application/javascript", body=js
+                ),
+            )
+            page.evaluate(
+                """() => new Promise((resolve) => {
+                    const s = document.createElement('script');
+                    s.src = '/__turnstile_api.js';
+                    s.onload = () => resolve(true);
+                    s.onerror = () => resolve(false);
+                    document.head.appendChild(s);
+                    setTimeout(() => resolve(false), 8000);
+                })"""
+            )
+            time.sleep(1)
             if _turnstile_ready(page):
-                log("✅ Turnstile api.js 内联注入成功")
+                log("✅ Turnstile api.js 同源转发加载成功")
                 return True
-            log("⚠️ 内联注入后 window.turnstile 仍不可用")
+            log("⚠️ 同源转发后 window.turnstile 仍不可用")
         else:
-            log(f"⚠️ 内联注入下载失败: HTTP {resp.status}")
+            log(f"⚠️ 下载 api.js 失败: HTTP {resp.status}")
     except Exception as e:
         log(f"⚠️ 内联注入 api.js 异常: {e}")
     return False
@@ -707,6 +735,49 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
+def run_renewals(p, proxy, due, servers):
+    """在指定通道上执行续期；返回 (是否成功加载 Turnstile 环境, results)"""
+    label = proxy or "直连"
+    log(f"🚀 启动反检测内核浏览器（{label}）...")
+    results = []
+    browser = None
+    try:
+        browser, page = open_browser(p, proxy)
+        attach_net_log(page)
+        log("🌐 打开 coalbyte 页面...")
+        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+        handle_cloudflare(page, timeout=120)
+        if not load_turnstile_api(page):
+            log(f"⚠️ 通道 {label} 无法加载 Turnstile，切换下一个通道")
+            return False, results
+        log(f"✅ 通道 {label} 已就绪")
+        for sid, old_due in due:
+            ok, detail = renew_service(page, sid)
+            if ok:
+                new_due = detail.get("expiresAt")
+                days = detail.get("renewalDays")
+                servers[sid] = {
+                    "last_renew_at": _now_iso(),
+                    "expires_at": new_due,
+                    "renewal_days": days,
+                }
+                results.append(("ok", sid, old_due, new_due))
+                log(f"🎉 [{sid}] 续期成功，{days} 天，到期 {fmt_time(new_due)}")
+            else:
+                results.append(("fail", sid, old_due, detail))
+                log(f"❌ [{sid}] 续期失败: {detail}")
+        return True, results
+    except Exception as e:
+        log(f"❌ 通道 {label} 执行异常: {e}")
+        return False, results
+    finally:
+        if browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
 def main():
     log(
         f"🔍 凭证检测: EMAIL={'已配置' if EMAIL else '未配置'}, "
@@ -757,37 +828,14 @@ def main():
 
     results = []
     with sync_playwright() as p:
-        log("🚀 启动反检测内核浏览器...")
-        browser, page = open_browser(p)
-        try:
-            attach_net_log(page)
-            log("🌐 打开 coalbyte 页面...")
-            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
-            handle_cloudflare(page, timeout=120)
-
-            for sid, old_due in due:
-                ok, detail = renew_service(page, sid)
-                if ok:
-                    new_due = detail.get("expiresAt")
-                    days = detail.get("renewalDays")
-                    servers[sid] = {
-                        "last_renew_at": _now_iso(),
-                        "expires_at": new_due,
-                        "renewal_days": days,
-                    }
-                    results.append(("ok", sid, old_due, new_due))
-                    log(f"🎉 [{sid}] 续期成功，{days} 天，到期 {fmt_time(new_due)}")
-                else:
-                    results.append(("fail", sid, old_due, detail))
-                    log(f"❌ [{sid}] 续期失败: {detail}")
-        except Exception as e:
-            log(f"❌ 浏览器流程出错: {e}")
-            results.append(("fail", "-", "-", str(e)))
-        finally:
-            try:
-                browser.close()
-            except Exception:
-                pass
+        for proxy in proxy_candidates():
+            got_env, channel_results = run_renewals(p, proxy, due, servers)
+            results.extend(channel_results)
+            if got_env:
+                break
+    if not results:
+        log("❌ 所有通道均未能加载 Turnstile")
+        results.append(("fail", "-", "-", "所有通道均未能加载 Turnstile"))
 
     ok_list = [r for r in results if r[0] == "ok"]
     fail_list = [r for r in results if r[0] == "fail"]
