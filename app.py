@@ -19,6 +19,11 @@ import time
 import requests
 
 try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+try:
     from patchright.sync_api import sync_playwright
     USING_PATCHRIGHT = True
 except ImportError:
@@ -48,6 +53,13 @@ SITEKEY = os.environ.get("TURNSTILE_SITEKEY") or "0x4AAAAAAGUbJl92hTccKCV2"
 PLATFORM = "CoalByte"
 
 SUPABASE_REF = os.environ.get("COAL_SUPABASE_REF") or "qkizsksiasriyrifkimk"
+COOKIE_VALUE = (os.environ.get("COOKIE_VALUE") or "").strip()
+SUPABASE_URL = (
+    os.environ.get("COAL_SUPABASE_URL") or f"https://{SUPABASE_REF}.supabase.co"
+).rstrip("/")
+AUTH_AT = None
+AUTH_RT = None
+AUTH_SESSION = None
 SERVER_PAGE = f"{BASE_URL}/en/dashboard/server?id={{sid}}"
 LOGGED_IN = False
 
@@ -678,6 +690,162 @@ def api_precheck(sid):
     except Exception as e:
         log(f"⚠️ [{sid}] 状态查询异常: {e}")
         return None, None
+
+
+def supabase_conf():
+    """Supabase url + anon key：环境变量优先，其次 .coal_meta.json"""
+    key = os.environ.get("COAL_SUPABASE_ANON_KEY") or ""
+    if not key:
+        try:
+            with open(".coal_meta.json", "r", encoding="utf-8") as f:
+                key = (json.load(f) or {}).get("supabase_anon_key") or ""
+        except Exception:
+            key = ""
+    return SUPABASE_URL, key
+
+
+def supabase_refresh(refresh_token):
+    """refresh_token 换 access_token；Supabase 会轮换 refresh，需回写"""
+    url, key = supabase_conf()
+    if not key:
+        log("⚠️ 缺少 Supabase anon key，免登录不可用（配 COAL_SUPABASE_ANON_KEY 或 --init）")
+        return None
+    try:
+        resp = requests.post(
+            f"{url}/auth/v1/token",
+            params={"grant_type": "refresh_token"},
+            headers={"apikey": key, "Content-Type": "application/json"},
+            json={"refresh_token": refresh_token},
+            timeout=30,
+        )
+    except Exception as exc:
+        log(f"⚠️ Supabase 刷新异常: {exc}")
+        return None
+    if resp.status_code != 200:
+        log(f"⚠️ Supabase 刷新失败 {resp.status_code}: {resp.text[:150]}")
+        return None
+    data = resp.json() or {}
+    rotated = data.get("refresh_token") and data.get("refresh_token") != refresh_token
+    log(f"🔑 Supabase 会话已刷新（refresh 轮换: {'是' if rotated else '否'}）")
+    return data
+
+
+def inject_supabase(page, session):
+    """把 Supabase 会话写进 localStorage，免账密登录"""
+    try:
+        page.goto(f"{BASE_URL}/en/login", wait_until="domcontentloaded", timeout=60000)
+        handle_cloudflare(page, timeout=120)
+        page.evaluate(
+            "([k, v]) => { try { localStorage.setItem(k, v); } catch (e) {} }",
+            [f"sb-{SUPABASE_REF}-auth-token", json.dumps(session)],
+        )
+        page.goto(
+            SERVER_PAGE.format(sid=SERVER_IDS[0]),
+            wait_until="domcontentloaded",
+            timeout=60000,
+        )
+        page.wait_for_timeout(2500)
+        if "/en/login" in page.url:
+            log(f"⚠️ 注入会话后仍停在登录页: {page.url}")
+            return False
+        log(f"🍪 Supabase 会话生效，已进入 {page.url[:80]}")
+        return True
+    except Exception as exc:
+        log(f"⚠️ 注入 Supabase 会话失败: {exc}")
+        return False
+
+
+def api_renew(sid, token, access_token=None):
+    """直接 POST /api/pelican/renew（不点弹窗）"""
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": BASE_URL,
+        "Referer": f"{BASE_URL}/en/dashboard/server?id={sid}",
+        "User-Agent": DEFAULT_UA,
+    }
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+    try:
+        resp = requests.post(
+            f"{BASE_URL}{RENEW_API}",
+            headers=headers,
+            json={
+                "serverId": sid,
+                "email": EMAIL,
+                "serverType": "generic",
+                "turnstileToken": token,
+            },
+            timeout=60,
+        )
+    except Exception as exc:
+        return None, {"error": f"请求异常: {exc}"}
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"error": resp.text[:200]}
+    return resp.status_code, data or {}
+
+
+def renew_via_api(page, sid, old_due=None):
+    """API 快路径：拿 Turnstile token 后直接提交，绕开 Renew 弹窗"""
+    try:
+        page.goto(SERVER_PAGE.format(sid=sid), wait_until="domcontentloaded", timeout=60000)
+        handle_cloudflare(page, timeout=120)
+        _dismiss_announcement(page)
+        if not load_turnstile_api(page):
+            return False, "Turnstile api.js 加载失败"
+        msg = "未知错误"
+        for attempt in range(1, 3):
+            if not render_turnstile_widget(page):
+                return False, "Turnstile 组件渲染失败"
+            if not solve_turnstile_os(page, timeout=150):
+                return False, f"Turnstile 验证超时（{_ts_debug(page)}）"
+            token = _wait_token(page, 20)
+            if not token:
+                msg = "Turnstile token 读取失败"
+                log(f"⚠️ {msg}，重新渲染（{_ts_debug(page)}）")
+                continue
+            log(f"🔑 API 直调：token {len(token)} 字符，提交续期...")
+            status, data = api_renew(sid, token, AUTH_AT)
+            if status and status < 400 and data.get("success"):
+                new_due = data.get("expiresAt") or old_due
+                return True, {
+                    "expiresAt": new_due,
+                    "renewalDays": data.get("renewalDays"),
+                }
+            msg = (
+                data.get("error_en")
+                or data.get("error")
+                or data.get("message")
+                or f"HTTP {status}"
+            )
+            log(f"⚠️ API 直调第 {attempt} 次失败: {msg}")
+            time.sleep(3)
+        return False, msg
+    except Exception as exc:
+        return False, f"API 直调异常: {exc}"
+
+
+def api_can_renew(sid):
+    """读取 renewal.canRenew；None 表示取不到（不参与门控）"""
+    try:
+        resp = requests.get(
+            f"{BASE_URL}{STATUS_API}",
+            params={"id": sid, "email": EMAIL},
+            headers={
+                "Accept": "application/json",
+                "Referer": f"{BASE_URL}/en/dashboard",
+                "User-Agent": DEFAULT_UA,
+            },
+            timeout=30,
+        )
+        if resp.status_code >= 400:
+            return None
+        renewal = ((resp.json() or {}).get("server") or {}).get("renewal") or {}
+        return renewal.get("canRenew")
+    except Exception:
+        return None
 
 
 def renew_in_page(page, sid, token):
@@ -1334,6 +1502,11 @@ def renew_via_ui(page, sid, old_due=None):
 def renew_service(page, sid, old_due=None):
     """完成 Turnstile 验证并提交续期，返回 (是否成功, 数据或错误信息)"""
     msg = "未知错误"
+    if AUTH_AT:
+        ok, detail = renew_via_api(page, sid, old_due)
+        if ok:
+            return True, detail
+        log(f"⚠️ API 直调失败（{detail}），回退网页流程")
     if LOGGED_IN:
         try:
             ok, detail = renew_via_ui(page, sid, old_due)
@@ -1458,12 +1631,15 @@ def run_renewals(p, proxy, due, servers):
         attach_net_log(page)
         global LOGGED_IN
         LOGGED_IN = False
-        if PASSWORD:
+        if AUTH_SESSION and inject_supabase(page, AUTH_SESSION):
+            LOGGED_IN = True
+            log(f"✅ 通道 {label} 已就绪（Supabase 会话注入）")
+        elif PASSWORD:
             if not login_with_password(page):
                 log(f"⚠️ 通道 {label} 账号密码登录失败，切换下一个通道")
                 return False, results
             LOGGED_IN = True
-            log(f"✅ 通道 {label} 已就绪（登录成功，走弹窗点击续期）")
+            log(f"✅ 通道 {label} 已就绪（账密登录）")
         else:
             log("⚠️ 未配置 PASSWORD，退回匿名 widget 取 token 模式")
             log("🌐 打开 coalbyte 页面...")
@@ -1501,6 +1677,7 @@ def run_renewals(p, proxy, due, servers):
 
 
 def main():
+    global AUTH_AT, AUTH_RT, AUTH_SESSION, EMAIL
     log(
         f"🔍 凭证检测: EMAIL={'已配置' if EMAIL else '未配置'}, "
         f"PASSWORD={'已配置' if PASSWORD else '未配置'}, "
@@ -1513,6 +1690,18 @@ def main():
 
     state = load_state()
     servers = state["servers"]
+
+    if COOKIE_VALUE:
+        AUTH_SESSION = supabase_refresh(COOKIE_VALUE)
+        if AUTH_SESSION:
+            AUTH_AT = AUTH_SESSION.get("access_token")
+            AUTH_RT = AUTH_SESSION.get("refresh_token")
+            if not EMAIL:
+                EMAIL = (AUTH_SESSION.get("user") or {}).get("email") or ""
+                if EMAIL:
+                    log(f"📧 由 Supabase 会话取到邮箱: {mask_email(EMAIL)}")
+    if not EMAIL:
+        log("⚠️ 未配置 EMAIL，且 Supabase 会话取不到邮箱，API 预检将不可用")
 
     if IS_PROXY:
         log(f"⚙️ 浏览器使用代理: {PROXY_SERVER}")
@@ -1529,6 +1718,10 @@ def main():
             log(f"📆 [{sid}] 到期 {fmt_time(old_due)}，剩余 {left_h:.1f}h")
         else:
             log(f"📆 [{sid}] 未取到到期时间（remaining={remaining}），按状态文件门控")
+
+        if api_can_renew(sid) is False and not DRY_RUN:
+            log(f"⏭️ [{sid}] 平台未开放续期（canRenew=false），本轮跳过")
+            continue
 
         record = servers.get(sid) or {}
         since = hours_since(record.get("last_renew_at"))
@@ -1562,6 +1755,10 @@ def main():
 
     ok_list = [r for r in results if r[0] == "ok"]
     fail_list = [r for r in results if r[0] == "fail"]
+
+    if AUTH_RT and AUTH_RT != COOKIE_VALUE:
+        state["cookie_value"] = AUTH_RT
+        log("🔁 refresh_token 已轮换并写入状态文件（请同步更新 COOKIE_VALUE secret）")
 
     if ok_list:
         try:

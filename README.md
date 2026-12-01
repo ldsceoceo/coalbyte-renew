@@ -42,3 +42,31 @@ CoalByte 免费服务器自动续期。骨架、过盾逻辑以 `eooce/Auto-Rene
 ## 免责声明
 
 本脚本仅供学习交流，使用需遵守 CoalByte 服务条款，风险自负。
+
+## Supabase 免登录 + API 直调（合并自 renew.py）
+
+`app.py` 现在有三种入口，按优先级自动选择：
+
+1. **`COOKIE_VALUE`（Supabase refresh_token）** → `supabase_refresh()` 换 access_token
+   （refresh 会轮换，轮换后的值写进 `renew_state.json` 的 `cookie_value`，记得同步回 secret）
+   → `inject_supabase()` 注入 `sb-<ref>-auth-token` 到 localStorage，**跳过账密登录和登录页盾**
+2. **`EMAIL` + `PASSWORD`** → 原来的浏览器账密登录
+3. 都没有 → 匿名模式（只渲染 widget 取 token）
+
+续期入口也变成两段：
+
+- **API 直调**（`renew_via_api`）：拿到 Turnstile token 后直接 `POST /api/pelican/renew`
+  （`{serverId,email,serverType:"generic",turnstileToken}`，可带 `Authorization: Bearer <access_token>`），
+  不再点 `Renew Server` → 弹窗 → `Confirm Renewal`
+- **网页兜底**：API 直调失败才回退原来的弹窗点击流程
+
+门控新增 `renewal.canRenew`：平台返回 `false` 直接跳过（`api_can_renew()`）。
+
+`supabase_conf()` 需要 anon key，来源优先级：`COAL_SUPABASE_ANON_KEY` 环境变量 → `.coal_meta.json`。
+后者是公开参数缓存（supabase url / anon key / turnstile sitekey），可用 `python renew.py --init` 生成或直接提交到仓库：
+
+```bash
+python renew.py --init   # 生成 .coal_meta.json（公开参数，可入库）
+```
+
+`renew.py` 保留为纯 API 版（不依赖浏览器做登录态/自动化的场景、或单一服务器快速续期）。
