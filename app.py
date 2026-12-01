@@ -934,7 +934,8 @@ def _unblock_point(page, x, y, tries=6):
 
 
 def _ts_coords(page):
-    return page.evaluate(
+    try:
+        coords = page.evaluate(
         """() => {
             function findWidget(root) {
                 const els = root.querySelectorAll(
@@ -956,7 +957,27 @@ def _ts_coords(page):
             const r = hit.getBoundingClientRect();
             return {cx: Math.round(r.x + 30), cy: Math.round(r.y + r.height / 2)};
         }"""
-    )
+        )
+    except Exception as exc:
+        log(f"ts coords js failed: {exc}")
+        coords = None
+    if coords:
+        return coords
+    try:
+        for frame in page.frames:
+            if "challenges.cloudflare.com" not in (frame.url or ""):
+                continue
+            el = frame.frame_element()
+            box = el.bounding_box()
+            if box and box["width"] > 50 and box["height"] > 20:
+                log(f"ts coords via frame element ({frame.url[:60]})")
+                return {
+                    "cx": int(box["x"] + 30),
+                    "cy": int(box["y"] + box["height"] / 2),
+                }
+    except Exception as exc:
+        log(f"ts coords frame fallback failed: {exc}")
+    return None
 
 
 def _activate_window():
@@ -1026,6 +1047,12 @@ def solve_turnstile_os(page, timeout=150, first_wait=8):
                 log(f"clicked turnstile ({clicks})")
             else:
                 log(f"turnstile coords not found ({clicks})")
+                if clicks == 1:
+                    try:
+                        for fr in page.frames:
+                            log(f"frame url: {(fr.url or '')[:90]}")
+                    except Exception:
+                        pass
             next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     return bool(_get_turnstile_token(page))
