@@ -136,10 +136,10 @@ _CLICK_BY_TEXT_JS = """
     var btns = document.querySelectorAll('button,a');
     for (var i = 0; i < btns.length; i++) {
         var t = (btns[i].innerText || '').trim();
-        if (t === label) {
+        if (t.indexOf(label) >= 0) {
             btns[i].scrollIntoView({block:'center'});
             btns[i].click();
-            return 'clicked:' + label;
+            return 'clicked:' + t;
         }
     }
     return 'notfound:' + label;
@@ -366,7 +366,35 @@ def _goto_server_page(sb) -> bool:
     return True
 
 
-def _open_renew_modal(sb) -> bool:
+def _close_extra_pages(sb) -> int:
+    """Renew 按钮会带出 popunder 广告页（uplcm.com / ay267.com 等），关掉并切回主窗口"""
+    closed = 0
+    try:
+        handles = sb.driver.window_handles
+    except Exception:
+        return 0
+    if len(handles) <= 1:
+        return 0
+    main = handles[0]
+    for h in handles[1:]:
+        try:
+            sb.driver.switch_to.window(h)
+            sb.driver.close()
+            closed += 1
+        except Exception:
+            pass
+    try:
+        sb.driver.switch_to.window(main)
+    except Exception:
+        pass
+    if closed:
+        print(f"🧹 已关闭 {closed} 个广告弹窗标签页")
+    return closed
+
+
+def _open_renew_modal(sb):
+    """点 Renew Server (5 Days)：可能弹确认框，也可能直接触发页面内 Turnstile。
+    返回 'modal' / 'direct' / None"""
     print("\n🔄 查找 Renew Server 按钮...")
     deadline = time.time() + 30
     clicked = False
@@ -376,6 +404,7 @@ def _open_renew_modal(sb) -> bool:
         except Exception:
             btn = None
         if btn is not None:
+            print(f"🔎 按钮文本: {(btn.text or '').strip()[:40]}")
             try:
                 sb.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
                 time.sleep(0.8)
@@ -388,33 +417,43 @@ def _open_renew_modal(sb) -> bool:
                 res = sb.execute_script(_CLICK_BY_TEXT_JS % "Renew Server")
                 if res.startswith("clicked"):
                     clicked = True
-                    print("🖱️ 已用 JS 点击 Renew Server")
+                    print(f"🖱️ 已用 JS 点击 {res.split(':', 1)[1]}")
                     break
-        # 文本兜底
         res = sb.execute_script(_CLICK_BY_TEXT_JS % "Renew Server")
         if res.startswith("clicked"):
             clicked = True
-            print("🖱️ 已用 JS 点击 Renew Server（兜底）")
+            print(f"🖱️ 已用 JS 点击 {res.split(':', 1)[1]}（兜底）")
             break
         time.sleep(2)
 
     if not clicked:
         print("❌ 未找到 Renew Server 按钮")
         sb.save_screenshot("renew_button_fail.png")
-        return False
+        return None
 
-    print("⏳ 等待续期弹窗（HUMAN VERIFICATION / RENEWAL CONFIRMATION）...")
+    # 点击会带出广告 popunder，先关掉再回到主页面
+    time.sleep(3)
+    _close_extra_pages(sb)
+
+    print("⏳ 等待确认框或页面内 Turnstile...")
     deadline = time.time() + 30
     while time.time() < deadline:
+        _close_extra_pages(sb)
         src = (sb.get_page_source() or "").upper()
         if "HUMAN VERIFICATION" in src or "RENEWAL CONFIRMATION" in src or "CONFIRM RENEWAL" in src:
-            print("✅ 续期弹窗已弹出")
-            return True
-        time.sleep(1)
+            print("✅ 续期确认框已弹出")
+            return "modal"
+        try:
+            if sb.execute_script(_EXISTS_JS):
+                print("✅ 页面内出现 Turnstile（无确认框，判定为直接提交）")
+                return "direct"
+        except Exception:
+            pass
+        time.sleep(2)
 
-    print("⚠️ 未检测到续期弹窗")
+    print("⚠️ 未检测到确认框，也未检测到 Turnstile，按已提交处理")
     sb.save_screenshot("renew_modal_fail.png")
-    return False
+    return "direct"
 
 
 def _confirm_renewal(sb) -> bool:
@@ -497,13 +536,24 @@ def renew_server(sb):
     if not _goto_server_page(sb):
         return
 
-    if not _open_renew_modal(sb):
-        send_tg_message("⚠️", "未找到续期入口", "Renew Server 按钮或弹窗未出现")
+    state = _open_renew_modal(sb)
+    if state is None:
+        send_tg_message("⚠️", "未找到续期入口", "Renew Server 按钮未出现")
         return
 
-    if not _confirm_renewal(sb):
-        send_tg_message("❌", "续期提交失败", "Confirm Renewal 未成功点击")
-        return
+    if state == "modal":
+        if not _confirm_renewal(sb):
+            send_tg_message("❌", "续期提交失败", "Confirm Renewal 未成功点击")
+            return
+    else:
+        # 无确认框：点击即提交，页面内 Turnstile 若出现则补一次过盾
+        try:
+            if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
+                print("🔐 页面内 Turnstile 未通过，尝试过盾...")
+                handle_turnstile(sb)
+                time.sleep(3)
+        except Exception:
+            pass
 
     _check_renew_result(sb)
 
