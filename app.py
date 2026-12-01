@@ -48,13 +48,8 @@ SITEKEY = os.environ.get("TURNSTILE_SITEKEY") or "0x4AAAAAAGUbJl92hTccKCV2"
 PLATFORM = "CoalByte"
 
 SUPABASE_REF = os.environ.get("COAL_SUPABASE_REF") or "qkizsksiasriyrifkimk"
-COOKIE_VALUE = (os.environ.get("COOKIE_VALUE") or "").strip()
-SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY") or (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFraXpza3NpYXNyaXlyaWZraW1rIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc1MDM3NjEsImV4cCI6MjEwMzA3OTc2MX0.hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc"
-)
 SERVER_PAGE = f"{BASE_URL}/en/dashboard/server?id={{sid}}"
 LOGGED_IN = False
-SESSION_CACHE = None
 
 # --- 代理配置（由工作流 shell 脚本写入 $GITHUB_ENV）---
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
@@ -420,81 +415,6 @@ def solve_modal_turnstile(page, timeout=90):
         return True
     log("❌ Turnstile 验证超时。")
     return False
-
-
-def _supabase_refresh(refresh_token, timeout=25):
-    """Exchange a refresh_token for a fresh Supabase session."""
-    try:
-        resp = requests.post(
-            f"https://{SUPABASE_REF}.supabase.co/auth/v1/token",
-            params={"grant_type": "refresh_token"},
-            headers={
-                "apikey": SUPABASE_ANON_KEY,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            json={"refresh_token": refresh_token},
-            timeout=timeout,
-        )
-        if resp.status_code != 200:
-            log(f"Supabase refresh failed: HTTP {resp.status_code} {resp.text[:120]}")
-            return None
-        data = resp.json() or {}
-        if not data.get("access_token"):
-            return None
-        return data
-    except Exception as exc:
-        log(f"Supabase refresh error: {exc}")
-        return None
-
-
-def _persist_refresh_token(old_token, new_token):
-    """Write the rotated refresh_token back to the COOKIE_VALUE secret when a PAT is available."""
-    if not new_token or new_token == old_token:
-        return
-    pat = os.environ.get("GH_TOKEN") or ""
-    repo = os.environ.get("GITHUB_REPOSITORY") or ""
-    if not pat or not repo:
-        log("refresh_token rotated but GH_TOKEN/GITHUB_REPOSITORY missing, secret not updated")
-        return
-    try:
-        res = subprocess.run(
-            ["gh", "secret", "set", "COOKIE_VALUE", "--body", new_token, "--repo", repo],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env={**os.environ, "GH_TOKEN": pat},
-        )
-        if res.returncode == 0:
-            log("refresh_token rotated and written back to COOKIE_VALUE")
-        else:
-            log(f"refresh_token write back failed: {(res.stderr or '').strip()[:160]}")
-    except Exception as exc:
-        log(f"refresh_token write back error: {exc}")
-
-
-def apply_supabase_session(ctx):
-    """Inject Supabase session into localStorage so the dashboard loads signed in."""
-    global COOKIE_VALUE, SESSION_CACHE
-    if not COOKIE_VALUE:
-        return False
-    session = SESSION_CACHE or _supabase_refresh(COOKIE_VALUE)
-    if session and not SESSION_CACHE:
-        SESSION_CACHE = session
-    if not session:
-        log("COOKIE_VALUE refresh failed, session not injected")
-        return False
-    _persist_refresh_token(COOKIE_VALUE, session.get("refresh_token"))
-    if session.get("refresh_token"):
-        COOKIE_VALUE = session["refresh_token"]
-    key = f"sb-{SUPABASE_REF}-auth-token"
-    script = (
-        "(() => { try { localStorage.setItem(%s, %s); } catch (e) {} })()"
-        % (json.dumps(key), json.dumps(json.dumps(session)))
-    )
-    ctx.add_init_script(script)
-    log("Supabase session injected from COOKIE_VALUE")
-    return True
 
 
 def open_browser(p, proxy_server=None):
@@ -873,23 +793,56 @@ def _click_renew_button(page, timeout=45):
     except Exception:
         pass
     deadline = time.time() + timeout
-    selectors = [
-        'button:has-text("Renew Server")',
-        'div.p-4.rounded-xl button.px-4.py-2',
-        'button.px-4.py-2',
-        'button:has-text("Renew")',
-    ]
+    logged = False
+    last = None
     while time.time() < deadline:
-        for sel in selectors:
+        loc = page.locator('button:has-text("Renew Server")')
+        try:
+            count = loc.count()
+        except Exception:
+            count = 0
+        if count:
+            btn = loc.first
+            if not logged:
+                try:
+                    log(
+                        "renew button: count=%s visible=%s enabled=%s aria=%s"
+                        % (
+                            count,
+                            btn.is_visible(),
+                            btn.is_enabled(),
+                            btn.get_attribute("aria-disabled"),
+                        )
+                    )
+                except Exception:
+                    pass
+                logged = True
             try:
-                btn = page.locator(sel).first
-                if btn.count() and btn.is_visible() and btn.is_enabled():
-                    btn.click(timeout=5000)
-                    log("Clicked Renew Server button")
-                    return True
+                btn.scroll_into_view_if_needed(timeout=3000)
             except Exception:
-                continue
-        page.wait_for_timeout(1000)
+                pass
+            for mode in ("normal", "force", "js"):
+                try:
+                    if mode == "normal":
+                        btn.click(timeout=6000)
+                    elif mode == "force":
+                        btn.click(timeout=6000, force=True)
+                    else:
+                        page.evaluate(
+                            """() => {
+                                const b = Array.from(document.querySelectorAll('button'))
+                                    .find(x => (x.innerText || '').includes('Renew Server'));
+                                if (b) b.click();
+                            }"""
+                        )
+                    log(f"Clicked Renew Server button ({mode})")
+                    return True
+                except Exception as exc:
+                    last = exc
+                    log(f"renew click {mode} failed: {str(exc)[:110]}")
+        page.wait_for_timeout(1500)
+    if last is not None:
+        log(f"renew click gave up: {str(last)[:140]}")
     return False
 
 
@@ -973,7 +926,14 @@ def renew_via_ui(page, sid, old_due=None):
     if not _click_renew_button(page):
         _page_diag(page)
         return False, "Renew Server button not found (session missing or button disabled)"
-    if not _modal_ready(page):
+    for other in list(page.context.pages):
+        if other is not page:
+            try:
+                other.close()
+            except Exception:
+                pass
+    if not _modal_ready(page, timeout=90):
+        _page_diag(page)
         return False, "Renewal modal did not appear"
     deadline = time.time() + 120
     clicks = 0
@@ -1126,10 +1086,7 @@ def run_renewals(p, proxy, due, servers):
         attach_net_log(page)
         global LOGGED_IN
         LOGGED_IN = False
-        if COOKIE_VALUE and apply_supabase_session(page.context):
-            LOGGED_IN = True
-            log(f"✅ 通道 {label} 已就绪（COOKIE_VALUE 会话已注入，走弹窗点击续期）")
-        elif PASSWORD:
+        if PASSWORD:
             if not login_with_password(page):
                 log(f"⚠️ 通道 {label} 账号密码登录失败，切换下一个通道")
                 return False, results
@@ -1175,7 +1132,6 @@ def main():
     log(
         f"🔍 凭证检测: EMAIL={'已配置' if EMAIL else '未配置'}, "
         f"PASSWORD={'已配置' if PASSWORD else '未配置'}, "
-        f"COOKIE_VALUE={'已配置' if COOKIE_VALUE else '未配置'}, "
         f"SERVER_IDS={','.join(SERVER_IDS) or '未配置'}, 间隔={RENEW_INTERVAL_HOURS}h"
     )
     if not EMAIL or not SERVER_IDS:
