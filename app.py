@@ -871,12 +871,66 @@ def _page_diag(page):
         log(f"⚠️ 页面诊断失败: {exc}")
 
 
+def _dismiss_announcement(page):
+    """关闭 CoalByte 的 Platform Under Active Development 公告弹窗，
+    否则它会盖住一切，后续所有点击和弹窗判定全部失效。"""
+    try:
+        res = page.evaluate(
+            """() => {
+                const texts = ['GOT IT, CONTINUE', 'Got it, continue'];
+                for (const btn of document.querySelectorAll('button')) {
+                    const t = (btn.innerText || '').trim();
+                    if (texts.some(x => t.toUpperCase() === x.toUpperCase())) {
+                        btn.click();
+                        return 'clicked';
+                    }
+                }
+                const dlg = Array.from(document.querySelectorAll('div'))
+                    .find(d => (d.innerText || '').includes('Under Active Development')
+                               && d.querySelector('button'));
+                if (dlg) {
+                    const close = dlg.querySelector('button[aria-label*="lose"], button svg');
+                    if (close) {
+                        (close.closest('button') || close).click();
+                        return 'closed-x';
+                    }
+                }
+                return 'none';
+            }"""
+        )
+        if res == "none":
+            log("ℹ️ 未发现公告弹窗")
+        else:
+            log("🪧 已关闭公告弹窗")
+            page.wait_for_timeout(1500)
+            # 关掉后若还在（重新渲染），再补一次
+            if page.evaluate(
+                """() => !!Array.from(document.querySelectorAll('div'))
+                    .find(d => (d.innerText || '').includes('Under Active Development')
+                               && d.offsetHeight > 0)"""
+            ):
+                page.evaluate(
+                    """() => {
+                        for (const btn of document.querySelectorAll('button')) {
+                            if ((btn.innerText || '').trim().toUpperCase() === 'GOT IT, CONTINUE') {
+                                btn.click();
+                                break;
+                            }
+                        }
+                    }"""
+                )
+                page.wait_for_timeout(1000)
+    except Exception as exc:
+        log(f"⚠️ 关闭公告弹窗失败: {exc}")
+
+
 def _modal_ready(page, timeout=30):
     deadline = time.time() + timeout
     while time.time() < deadline:
         for text in ("HUMAN VERIFICATION", "RENEWAL CONFIRMATION", "Confirm Renewal"):
             try:
-                if page.get_by_text(text, exact=False).count() > 0:
+                loc = page.get_by_text(text, exact=False).first
+                if loc.count() > 0 and loc.is_visible():
                     return True
             except Exception:
                 pass
@@ -1240,6 +1294,8 @@ def renew_via_ui(page, sid, old_due=None):
         return False, f"服务器页无法访问: {last_exc}"
     handle_cloudflare(page, timeout=120)
     page.wait_for_timeout(3000)
+    _dismiss_announcement(page)
+    _close_extra_pages(page)
     modal_ok = False
     for mode in ("normal", "js", "force"):
         if not _click_renew_button(page, mode=mode):
