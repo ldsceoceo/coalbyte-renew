@@ -345,32 +345,38 @@ def _dismiss_notice(sb):
         print(f"⚠️ 关闭公告弹窗失败: {e}")
 
 
-def _goto_server_page(sb) -> bool:
-    print(f"\n🖥️  打开服务器详情页: {SERVER_URL}")
-    sb.uc_open_with_reconnect(SERVER_URL, reconnect_time=6)
+_RENEW_PRESENT_JS = """
+(function(){
+    var bs = document.querySelectorAll('button');
+    for (var i = 0; i < bs.length; i++) {
+        if (((bs[i].innerText || '') + (bs[i].getAttribute('aria-label') || '')).indexOf('Renew Server') >= 0)
+            return true;
+    }
+    return false;
+})()
+"""
+
+
+def _has_renew_button(sb) -> bool:
+    try:
+        return bool(sb.execute_script(_RENEW_PRESENT_JS))
+    except Exception:
+        return False
+
+
+def _prepare_page(sb, url: str) -> bool:
+    sb.uc_open_with_reconnect(url, reconnect_time=6)
     time.sleep(6)
-
-    for i in range(20):
-        src = (sb.get_page_source() or "").lower()
-        if "renew server" in src or "renewal" in src:
-            print(f"✅ 详情页已加载（{i+1}s）")
-            break
-        time.sleep(1)
-
-    cur_url = sb.get_current_url().lower()
-    if "/login" in cur_url:
+    if "/login" in (sb.get_current_url() or "").lower():
         print("❌ 会话失效，被踢回登录页")
         sb.save_screenshot("server_page_login_redirect.png")
         return False
-
     _dismiss_notice(sb)
     try:
         sb.execute_script(_NO_POPUP_JS)
-        print("🛡️ 已屏蔽 window.open 弹窗")
-    except Exception as e:
-        print(f"⚠️ 屏蔽弹窗失败: {e}")
-
-    for _ in range(3):
+    except Exception:
+        pass
+    for _ in range(2):
         _close_extra_pages(sb)
         try:
             removed = sb.execute_script(_PURGE_ADS_JS) or 0
@@ -381,6 +387,57 @@ def _goto_server_page(sb) -> bool:
         time.sleep(1)
     print(f"📄 当前页面: {sb.get_current_url()}")
     return True
+
+
+def _goto_server_page(sb) -> bool:
+    sid = _server_id()
+    candidates = [SERVER_URL]
+    if sid:
+        for tab in ("overview", "general", "info"):
+            u = f"{BASE_URL}/en/dashboard/server?id={sid}&tab={tab}"
+            if u not in candidates:
+                candidates.append(u)
+    if sid:
+        candidates.append(f"{BASE_URL}/en/dashboard")
+
+    for idx, url in enumerate(candidates, 1):
+        print(f"🖥️  第 {idx}/{len(candidates)} 次尝试打开: {url}")
+        if not _prepare_page(sb, url):
+            return False
+
+        if _has_renew_button(sb):
+            print("✅ 页面上找到 Renew Server 按钮")
+            return True
+
+        if _switch_to_overview(sb).startswith("clicked") and _has_renew_button(sb):
+            print("✅ 切换标签后找到 Renew Server 按钮")
+            return True
+
+        if url.endswith("/en/dashboard"):
+            # 从服务器列表进详情页
+            try:
+                res = sb.execute_script("""
+                (function(){
+                    var a = document.querySelector('a[href*="/dashboard/server?id="]');
+                    if (!a) return 'no-link';
+                    a.scrollIntoView({block:'center'});
+                    a.click();
+                    return 'clicked:' + a.getAttribute('href');
+                })()
+                """)
+                print(f"🖱️ 列表页点击服务器: {res}")
+                time.sleep(6)
+                if _has_renew_button(sb):
+                    print("✅ 从列表进入详情页后找到 Renew Server 按钮")
+                    return True
+            except Exception as e:
+                print(f"⚠️ 列表页点击失败: {e}")
+
+        _dump_buttons(sb, f"第{idx}次尝试")
+
+    print("❌ 所有入口尝试完毕，仍未找到 Renew Server 按钮")
+    sb.save_screenshot("server_page_no_renew.png")
+    return False
 
 
 _NO_POPUP_JS = """
