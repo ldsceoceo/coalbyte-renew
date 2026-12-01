@@ -927,6 +927,97 @@ def _click_confirm_renewal(page, timeout=45):
     return False
 
 
+def _close_extra_pages(page):
+    """Close ad popunder tabs opened by the invisible overlay clicks."""
+    try:
+        for other in list(page.context.pages):
+            if other is not page:
+                try:
+                    other.close()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _unblock_point(page, x, y, tries=6):
+    """Neutralize invisible full-screen ad layers that swallow the click."""
+    removed = 0
+    for _ in range(tries):
+        info = page.evaluate(
+            """(pt) => {
+                const el = document.elementFromPoint(pt[0], pt[1]);
+                if (!el) return {done: true};
+                if (el.tagName === 'IFRAME' || el.closest('iframe')) return {done: true};
+                const cs = getComputedStyle(el);
+                return {
+                    done: false,
+                    tag: el.tagName,
+                    cls: String(el.className || '').slice(0, 40),
+                    z: cs.zIndex,
+                    pos: cs.position,
+                };
+            }""",
+            [x, y],
+        )
+        if not info or info.get("done"):
+            if removed:
+                log(f"click point unblocked after {removed} removal(s)")
+            return True
+        log(f"point blocked by {info.get('tag')}.{info.get('cls')} z={info.get('z')} pos={info.get('pos')}")
+        page.evaluate(
+            """(pt) => {
+                const el = document.elementFromPoint(pt[0], pt[1]);
+                if (!el) return;
+                el.style.setProperty('pointer-events', 'none', 'important');
+                el.style.setProperty('display', 'none', 'important');
+            }""",
+            [x, y],
+        )
+        removed += 1
+        page.wait_for_timeout(300)
+    return False
+
+
+def _blind_click_turnstile(page):
+    """Single silent CDP click on the modal Turnstile checkbox (no DOM storm)."""
+    try:
+        handles = page.query_selector_all(CF_IFRAME_SELECTOR)
+    except Exception as exc:
+        log(f"blind click: iframe query failed: {exc}")
+        return False
+    box = None
+    for handle in handles:
+        try:
+            b = handle.bounding_box()
+        except Exception:
+            b = None
+        if b and b["width"] > 10 and b["height"] > 10:
+            box = b
+    if not box:
+        log("blind click: no visible turnstile iframe")
+        return False
+    x = box["x"] + 28
+    y = box["y"] + box["height"] / 2
+    _unblock_point(page, x, y)
+    try:
+        cdp = page.context.new_cdp_session(page)
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        time.sleep(0.12)
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        log(f"blind click at ({x:.0f},{y:.0f})")
+    except Exception as exc:
+        log(f"blind click failed: {exc}")
+        return False
+    return True
+
+
 def renew_via_ui(page, sid, old_due=None):
     """Renew through the site modal: click Renew Server, solve the interactive Turnstile, confirm, verify expiresAt."""
     last_exc = None
@@ -962,10 +1053,28 @@ def renew_via_ui(page, sid, old_due=None):
     if not modal_ok:
         _page_diag(page)
         return False, "Renewal modal did not appear"
-    if not solve_modal_turnstile(page, timeout=150):
-        return False, f"Turnstile verification timeout ({_ts_debug(page)})"
-    log("Turnstile verified")
-    if not _click_confirm_renewal(page):
+    page.wait_for_timeout(3000)
+    _close_extra_pages(page)
+    if _blind_click_turnstile(page):
+        _close_extra_pages(page)
+        time.sleep(15)
+        if _get_turnstile_token(page):
+            log("Turnstile token ready after blind click")
+        else:
+            log("blind click yielded no token, falling back to eooce solver")
+            solve_modal_turnstile(page, timeout=90)
+    else:
+        solve_modal_turnstile(page, timeout=120)
+    if not _get_turnstile_token(page) and not _modal_verified(page):
+        log(f"turnstile still pending ({_ts_debug(page)})")
+    confirmed = False
+    for attempt in range(1, 4):
+        if _click_confirm_renewal(page, timeout=25):
+            confirmed = True
+            break
+        log(f"Confirm Renewal still disabled, re-running turnstile solver ({attempt}/3)")
+        solve_modal_turnstile(page, timeout=60)
+    if not confirmed:
         return False, "Confirm Renewal stayed disabled"
     for _ in range(20):
         page.wait_for_timeout(3000)
