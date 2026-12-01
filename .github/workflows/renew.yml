@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   renew-coalbyte:
-    runs-on: ubuntu-24.04
+    runs-on: macos-latest
     timeout-minutes: 20
 
     steps:
@@ -26,12 +26,12 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: 安装系统依赖和 Python 依赖
+      - name: 安装依赖（macOS 自带 WindowServer 真 GPU 渲染，无需 xvfb）
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb xdotool
-          pip install patchright requests
-          python -m patchright install --with-deps chrome
+          brew install --cask google-chrome 2>/dev/null || true
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version || true
+          pip3 install patchright requests
+          python3 -m patchright install --with-deps chrome
 
       - name: 设置 sing-box 代理
         continue-on-error: true
@@ -50,7 +50,16 @@ jobs:
           RENEW_INTERVAL_HOURS: ${{ vars.RENEW_INTERVAL_HOURS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u app.py
+        run: python3 -u app.py
+
+      - name: 上传调试截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnstile-screenshots
+          path: "*.png"
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 更新时间戳
         if: always()
