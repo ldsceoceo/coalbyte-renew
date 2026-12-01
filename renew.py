@@ -921,7 +921,7 @@ def _check_renew_result(sb, before=None):
         print(f"⚠️ 抓取页面正文失败: {e}")
 
     remain = re.search(r"(\d+\s*days?\s*:\s*\d+\s*hr\s*:\s*\d+\s*min\s*:\s*\d+\s*sec)", body, re.I)
-    renewed = re.search(r"[^.。!]{0,50}renewed[^.。!]{0,60}", body, re.I)
+    renewed = re.search(r"renewed[^.。!]{0,40}", body, re.I)
     remain_txt = remain.group(1) if remain else ""
 
     msg = ""
