@@ -53,6 +53,7 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID") or ""
 
 IS_PROXY = (os.environ.get("IS_PROXY") or "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER") or "http://127.0.0.1:1080"
+USE_PROXY = IS_PROXY
 
 PLATFORM = "CoalByte"
 SITEKEY = "0x4AAAAAAGUbJl92hTccKCV2"
@@ -84,14 +85,29 @@ def log(message):
 
 
 def build_proxies():
-    if IS_PROXY:
+    if USE_PROXY:
         return {"http": PROXY_SERVER, "https": PROXY_SERVER}
     return None
 
 
+def probe_proxy(timeout=15):
+    """通过代理访问轻量接口，判断代理节点是否可用。"""
+    try:
+        resp = cffi_requests.get(
+            f"{BASE_URL}/api/maintenance",
+            proxies=build_proxies(),
+            impersonate="chrome",
+            timeout=timeout,
+        )
+        return resp.status_code < 500
+    except Exception as exc:
+        log(f"代理探测失败: {str(exc)[:120]}")
+        return False
+
+
 def open_browser(p):
     """启动浏览器，返回 (browser, page)。优先 patchright（反检测内核），未安装则退回原生 playwright。"""
-    proxy_arg = {"server": PROXY_SERVER} if IS_PROXY else None
+    proxy_arg = {"server": PROXY_SERVER} if USE_PROXY else None
     if USING_PATCHRIGHT:
         browser = p.chromium.launch(
             channel="chrome",
@@ -221,23 +237,48 @@ def hours_since(iso_text):
         return None
 
 
-def precheck(sess, sid):
-    """GET 状态查询（已无续期副作用）。返回 (expires_at, remaining_seconds) 或 (None, None)。"""
+def fetch_server(sid, timeout=25):
+    """GET 状态查询（已无续期副作用）。代理失败时自动回退直连。返回 (expires, remaining, 通道)。"""
+    global USE_PROXY
     url = f"{BASE_URL}/api/pelican/server"
-    try:
-        resp = sess.get(
-            url, params={"id": sid, "email": EMAIL},
-            headers={"Accept": "application/json", "Referer": f"{BASE_URL}/en/dashboard"},
-            timeout=60, impersonate="chrome",
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:120]}")
-        data = resp.json()
-        renewal = (data.get("server") or {}).get("renewal") or {}
-        return renewal.get("expiresAt"), renewal.get("remainingSeconds")
-    except Exception as exc:
-        log(f"[{sid}] 状态预检失败: {exc}")
-        return None, None
+    headers = {"Accept": "application/json", "Referer": f"{BASE_URL}/en/dashboard"}
+    attempts = []
+    if USE_PROXY:
+        attempts.append(("代理", build_proxies()))
+    attempts.append(("直连", None))
+    for label, proxies in attempts:
+        try:
+            resp = cffi_requests.get(
+                url, params={"id": sid, "email": EMAIL},
+                headers=headers, timeout=timeout,
+                impersonate="chrome", proxies=proxies,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:120]}")
+            data = resp.json()
+            renewal = (data.get("server") or {}).get("renewal") or {}
+            if label == "直连" and USE_PROXY:
+                log(f"[{sid}] 代理不可用，已切换直连")
+                USE_PROXY = False
+            return renewal.get("expiresAt"), renewal.get("remainingSeconds"), label
+        except Exception as exc:
+            log(f"[{sid}] 预检失败（{label}）: {str(exc)[:140]}")
+    return None, None, None
+
+
+def goto_with_retry(page, url, retries=3):
+    """打开页面，失败重试。"""
+    last = None
+    for i in range(1, retries + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            return True
+        except Exception as exc:
+            last = exc
+            log(f"页面打开失败（第 {i}/{retries} 次）: {str(exc)[:120]}")
+            if i < retries:
+                page.wait_for_timeout(3000)
+    raise RuntimeError(f"页面打开失败: {last}")
 
 
 def inject_turnstile(page, retries=3):
@@ -453,14 +494,17 @@ def main():
     state = load_state()
     servers = state["servers"]
 
-    sess = cffi_requests.Session(impersonate="chrome")
+    global USE_PROXY
     if IS_PROXY:
-        sess.proxies = build_proxies()
-        log(f"预检使用代理 {PROXY_SERVER}")
+        if probe_proxy():
+            log(f"代理可用 {PROXY_SERVER}")
+        else:
+            log("代理不可用，改用直连")
+            USE_PROXY = False
 
     due = []
     for sid in SERVER_IDS:
-        old_due, remaining = precheck(sess, sid)
+        old_due, remaining, channel = fetch_server(sid)
         left_h = hours_left(old_due) if old_due else None
         if left_h is not None:
             log(f"[{sid}] 到期 {fmt_time(old_due)}，剩余 {left_h:.1f}h")
@@ -490,10 +534,12 @@ def main():
     results = []
     with sync_playwright() as p:
         log(f"🚀 启动反检测内核浏览器（{'patchright' if USING_PATCHRIGHT else 'playwright'}）...")
-        if IS_PROXY:
+        if USE_PROXY:
             log(f"浏览器使用代理 {PROXY_SERVER}")
+        else:
+            log("浏览器使用直连")
         browser, page = open_browser(p)
-        page.goto(f"{BASE_URL}/en/login", wait_until="domcontentloaded", timeout=60000)
+        goto_with_retry(page, f"{BASE_URL}/en/login")
         if not inject_turnstile(page):
             log("Turnstile 脚本加载失败，无法渲染验证组件")
             browser.close()
