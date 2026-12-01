@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb
-          pip install patchright curl_cffi
+          pip install patchright requests
           python -m patchright install --with-deps chrome
 
       - name: 设置 sing-box 代理
@@ -74,7 +74,7 @@ jobs:
           count=0
           for run_id in $runs; do
             count=$((count + 1))
-            if [ $count -gt 1 ]; then
+            if [ $count -gt 10 ]; then
               echo "删除运行记录: $run_id"
               gh run delete $run_id || true
             fi
