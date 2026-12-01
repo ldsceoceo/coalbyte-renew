@@ -445,15 +445,28 @@ def open_browser(p, proxy_server=None):
 
 
 def attach_net_log(page):
-    """记录 Turnstile 相关请求失败，便于定位网络阻塞"""
+    """记录 Turnstile 相关请求失败与控制台报错，便于定位"""
 
     def _on_fail(req):
         url = req.url or ""
         if "challenges.cloudflare.com" in url or "turnstile" in url:
             log(f"🌐 网络失败 {req.failure} {url[:100]}")
 
+    def _on_console(msg):
+        try:
+            text = msg.text or ""
+            if any(k in text for k in ("turnstile", "Turnstile", "CSP", "Content Security", "TrustedHTML", "Refused")):
+                log(f"🖥️ console[{msg.type}] {text[:160]}")
+        except Exception:
+            pass
+
+    def _on_pageerror(err):
+        log(f"🖥️ pageerror {str(err)[:160]}")
+
     try:
         page.on("requestfailed", _on_fail)
+        page.on("console", _on_console)
+        page.on("pageerror", _on_pageerror)
     except Exception:
         pass
 
@@ -481,10 +494,46 @@ def proxy_candidates():
     return cands
 
 
-def load_turnstile_api(page, timeout=25):
-    """加载 Turnstile api.js：先脚本标签，超时后用上下文请求下载并内联注入。"""
+def _wait_turnstile(page, timeout):
+    deadline = time.time() + max(1, timeout)
+    while time.time() < deadline:
+        if _turnstile_ready(page):
+            return True
+        time.sleep(1)
+    return _turnstile_ready(page)
+
+
+def _turnstile_state(page):
+    try:
+        return page.evaluate(
+            """() => ({
+                ts: typeof window.turnstile,
+                err: window.__tsError || null,
+                scripts: Array.from(document.scripts)
+                    .map(s => s.src).filter(Boolean).slice(-3)
+            })"""
+        )
+    except Exception as e:
+        return f"读取状态失败: {e}"
+
+
+def _download_turnstile_api(page):
+    try:
+        resp = page.context.request.get(TURNSTILE_API, timeout=30000)
+        if resp.ok:
+            return resp.text()
+        log(f"⚠️ 下载 api.js 失败: HTTP {resp.status}")
+    except Exception as e:
+        log(f"⚠️ 下载 api.js 异常: {e}")
+    return None
+
+
+def load_turnstile_api(page, timeout=20):
+    """加载 Turnstile api.js：脚本标签 → 同源转发 → currentScript 垫片内联执行"""
     if _turnstile_ready(page):
         return True
+
+    log("📥 尝试 1/3：脚本标签加载 api.js ...")
     try:
         page.evaluate(
             """() => new Promise((resolve) => {
@@ -494,24 +543,19 @@ def load_turnstile_api(page, timeout=25):
                 s.onload = () => resolve(true);
                 s.onerror = () => resolve(false);
                 document.head.appendChild(s);
-                setTimeout(() => resolve(false), 15000);
+                setTimeout(() => resolve(false), 12000);
             })"""
         )
     except Exception as e:
-        log(f"⚠️ Turnstile 脚本标签加载异常: {e}")
+        log(f"⚠️ 脚本标签注入异常: {e}")
+    if _wait_turnstile(page, timeout):
+        log("✅ Turnstile api.js 就绪（脚本标签）")
+        return True
 
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if _turnstile_ready(page):
-            log("✅ Turnstile api.js 就绪")
-            return True
-        time.sleep(1)
-
-    log("⚠️ Turnstile 脚本标签加载失败，改用同源转发注入...")
-    try:
-        resp = page.context.request.get(TURNSTILE_API, timeout=30000)
-        if resp.ok:
-            js = resp.text()
+    log("📥 尝试 2/3：同源转发注入 api.js ...")
+    js = _download_turnstile_api(page)
+    if js:
+        try:
             page.route(
                 "**/__turnstile_api.js",
                 lambda route: route.fulfill(
@@ -528,15 +572,41 @@ def load_turnstile_api(page, timeout=25):
                     setTimeout(() => resolve(false), 8000);
                 })"""
             )
-            time.sleep(1)
-            if _turnstile_ready(page):
-                log("✅ Turnstile api.js 同源转发加载成功")
-                return True
-            log("⚠️ 同源转发后 window.turnstile 仍不可用")
-        else:
-            log(f"⚠️ 下载 api.js 失败: HTTP {resp.status}")
-    except Exception as e:
-        log(f"⚠️ 内联注入 api.js 异常: {e}")
+        except Exception as e:
+            log(f"⚠️ 同源转发注入异常: {e}")
+        if _wait_turnstile(page, 12):
+            log("✅ Turnstile api.js 就绪（同源转发）")
+            return True
+        log(f"⚠️ 同源转发未生效: {_turnstile_state(page)}")
+
+        log("📥 尝试 3/3：currentScript 垫片内联执行 ...")
+        try:
+            page.evaluate(
+                """(js) => {
+                    try {
+                        const fake = {
+                            src: 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+                        };
+                        Object.defineProperty(document, 'currentScript', {
+                            configurable: true, get: () => fake
+                        });
+                        (0, eval)(js);
+                    } finally {
+                        try { delete document.currentScript; } catch (e) {}
+                    }
+                    return typeof window.turnstile;
+                }""",
+                js,
+            )
+        except Exception as e:
+            log(f"⚠️ 垫片内联执行异常: {e}")
+        if _wait_turnstile(page, 10):
+            log("✅ Turnstile api.js 就绪（垫片内联）")
+            return True
+        log(f"⚠️ 垫片内联未生效: {_turnstile_state(page)}")
+    else:
+        log("⚠️ 下载 api.js 失败，跳过后续注入")
+
     return False
 
 
