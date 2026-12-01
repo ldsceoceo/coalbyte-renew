@@ -52,8 +52,9 @@ COOKIE_VALUE = (os.environ.get("COOKIE_VALUE") or "").strip()
 SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY") or (
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFraXpza3NpYXNyaXlyaWZraW1rIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc1MDM3NjEsImV4cCI6MjEwMzA3OTc2MX0.hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc"
 )
-SERVER_PAGE = f"{BASE_URL}/en/dashboard/server?id={{sid}}&tab=overview"
+SERVER_PAGE = f"{BASE_URL}/en/dashboard/server?id={{sid}}"
 LOGGED_IN = False
+SESSION_CACHE = None
 
 # --- 代理配置（由工作流 shell 脚本写入 $GITHUB_ENV）---
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
@@ -474,10 +475,12 @@ def _persist_refresh_token(old_token, new_token):
 
 def apply_supabase_session(ctx):
     """Inject Supabase session into localStorage so the dashboard loads signed in."""
-    global COOKIE_VALUE
+    global COOKIE_VALUE, SESSION_CACHE
     if not COOKIE_VALUE:
         return False
-    session = _supabase_refresh(COOKIE_VALUE)
+    session = SESSION_CACHE or _supabase_refresh(COOKIE_VALUE)
+    if session and not SESSION_CACHE:
+        SESSION_CACHE = session
     if not session:
         log("COOKIE_VALUE refresh failed, session not injected")
         return False
@@ -863,9 +866,19 @@ def login_with_password(page, retries=2):
     return False
 
 
-def _click_renew_button(page, timeout=30):
+def _click_renew_button(page, timeout=45):
+    try:
+        page.mouse.wheel(0, 200)
+        page.wait_for_timeout(1500)
+    except Exception:
+        pass
     deadline = time.time() + timeout
-    selectors = ['button:has-text("Renew Server")', 'button:has-text("Renew")']
+    selectors = [
+        'button:has-text("Renew Server")',
+        'div.p-4.rounded-xl button.px-4.py-2',
+        'button.px-4.py-2',
+        'button:has-text("Renew")',
+    ]
     while time.time() < deadline:
         for sel in selectors:
             try:
@@ -878,6 +891,25 @@ def _click_renew_button(page, timeout=30):
                 continue
         page.wait_for_timeout(1000)
     return False
+
+
+def _page_diag(page):
+    try:
+        info = page.evaluate(
+            """(key) => ({
+                url: location.href,
+                title: document.title,
+                has_login: !!document.querySelector('input[type=password]'),
+                has_session: !!localStorage.getItem(key),
+                buttons: Array.from(document.querySelectorAll('button')).slice(0, 25)
+                    .map(b => ((b.innerText || '').trim().slice(0, 40)) + (b.disabled ? '[disabled]' : '')),
+                body: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 260),
+            })""",
+            f"sb-{SUPABASE_REF}-auth-token",
+        )
+        log(f"diag: {json.dumps(info, ensure_ascii=False)[:900]}")
+    except Exception as exc:
+        log(f"diag failed: {exc}")
 
 
 def _modal_ready(page, timeout=30):
@@ -939,6 +971,7 @@ def renew_via_ui(page, sid, old_due=None):
     handle_cloudflare(page, timeout=120)
     page.wait_for_timeout(3000)
     if not _click_renew_button(page):
+        _page_diag(page)
         return False, "Renew Server button not found (session missing or button disabled)"
     if not _modal_ready(page):
         return False, "Renewal modal did not appear"
