@@ -962,20 +962,9 @@ def renew_via_ui(page, sid, old_due=None):
     if not modal_ok:
         _page_diag(page)
         return False, "Renewal modal did not appear"
-    deadline = time.time() + 120
-    clicks = 0
-    while time.time() < deadline:
-        if _modal_verified(page):
-            break
-        try:
-            _click_cf_checkbox(page)
-            clicks += 1
-        except Exception:
-            pass
-        page.wait_for_timeout(4000)
-    else:
+    if not solve_modal_turnstile(page, timeout=150):
         return False, f"Turnstile verification timeout ({_ts_debug(page)})"
-    log(f"Turnstile verified after {clicks} click attempts")
+    log("Turnstile verified")
     if not _click_confirm_renewal(page):
         return False, "Confirm Renewal stayed disabled"
     for _ in range(20):
