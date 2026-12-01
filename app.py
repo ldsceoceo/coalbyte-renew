@@ -386,6 +386,9 @@ def solve_modal_turnstile(page, timeout=90):
             time.sleep(1)
             continue
         no_frame_seconds = 0
+        if clicks == 0 and time.time() - start < 12:
+            time.sleep(1)
+            continue
         if clicks > 0 and time.time() - last_click > 4 and not _cf_checkbox_visible(page):
             time.sleep(2)
             if _get_turnstile_token(page):
@@ -544,14 +547,15 @@ def _turnstile_state(page):
 
 
 def _download_turnstile_api(page):
+    """返回 (脚本内容, 重定向后的最终 URL)；api.js 会 302 到 /turnstile/v0/g/<hash>/api.js"""
     try:
         resp = page.context.request.get(TURNSTILE_API, timeout=30000)
         if resp.ok:
-            return resp.text()
+            return resp.text(), (resp.url or TURNSTILE_API)
         log(f"⚠️ 下载 api.js 失败: HTTP {resp.status}")
     except Exception as e:
         log(f"⚠️ 下载 api.js 异常: {e}")
-    return None
+    return None, None
 
 
 def load_turnstile_api(page, timeout=20):
@@ -579,7 +583,7 @@ def load_turnstile_api(page, timeout=20):
         return True
 
     log("📥 尝试 2/3：同源转发注入 api.js ...")
-    js = _download_turnstile_api(page)
+    js, final_url = _download_turnstile_api(page)
     if js:
         try:
             page.route(
@@ -608,11 +612,9 @@ def load_turnstile_api(page, timeout=20):
         log("📥 尝试 3/3：currentScript 垫片内联执行 ...")
         try:
             page.evaluate(
-                """(js) => {
+                """({js, scriptUrl}) => {
                     try {
-                        const fake = {
-                            src: 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-                        };
+                        const fake = { src: scriptUrl };
                         Object.defineProperty(document, 'currentScript', {
                             configurable: true, get: () => fake
                         });
@@ -622,7 +624,7 @@ def load_turnstile_api(page, timeout=20):
                     }
                     return typeof window.turnstile;
                 }""",
-                js,
+                {"js": js, "scriptUrl": final_url or TURNSTILE_API},
             )
         except Exception as e:
             log(f"⚠️ 垫片内联执行异常: {e}")
