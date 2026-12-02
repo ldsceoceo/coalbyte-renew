@@ -205,6 +205,7 @@ def _activate_window():
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
+    _install_ad_guard(sb)
 
     if sb.execute_script(_SOLVED_JS):
         print("✅ 已静默通过")
@@ -216,9 +217,39 @@ def handle_turnstile(sb) -> bool:
         time.sleep(0.5)
 
     for attempt in range(6):
+        _install_ad_guard(sb)
         if sb.execute_script(_SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
+
+        # 真实鼠标点击前，先确认落点没有被广告层接收
+        try:
+            info = sb.execute_script(_TURNSTILE_POINT_JS) or {}
+        except Exception as e:
+            info = {"ok": False, "reason": f"point-check-error:{e}"}
+        if not info.get("ok"):
+            reason = str(info.get("reason") or "")
+            if reason == "no-turnstile":
+                print("🧹 未定位到 Turnstile 框，清理广告覆盖层")
+                try:
+                    print(f"   清理结果: {sb.execute_script(_CLEAR_OVERLAY_JS)}")
+                except Exception as e:
+                    print(f"   ⚠️ 清理失败: {e}")
+            else:
+                print(f"🧹 验证框被遮挡: {reason}")
+                try:
+                    res = sb.execute_script(
+                        _UNBLOCK_TURNSTILE_JS % (int(info.get("x") or 0), int(info.get("y") or 0))
+                    )
+                    print(f"   清理结果: {res}")
+                except Exception as e:
+                    print(f"   ⚠️ 清理失败: {e}")
+                time.sleep(0.6)
+                try:
+                    again = sb.execute_script(_TURNSTILE_POINT_JS) or {}
+                    print(f"   复查: ok={again.get('ok')} {again.get('reason', '')}")
+                except Exception:
+                    pass
 
         print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
         try:
@@ -226,6 +257,8 @@ def handle_turnstile(sb) -> bool:
             sb.uc_gui_click_captcha()
         except Exception as e:
             print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+
+        _close_extra_pages(sb)
 
         for _ in range(16):
             time.sleep(0.5)
@@ -543,6 +576,97 @@ _PURGE_ADS_JS = """
 })()
 """
 
+# 广告外链清扫：防止 <a href="广告"> 吞掉真实鼠标点击
+_AD_GUARD_JS = """
+(function(){
+    var host = location.hostname;
+    function isExternal(a){
+        var h = a.getAttribute('href') || '';
+        if (!h) return false;
+        if (h.charAt(0) === '#') return false;
+        if (h.indexOf('javascript:') === 0) return false;
+        if (h.indexOf(host) >= 0) return false;
+        return /^https?:/i.test(h) || h.indexOf('//') === 0;
+    }
+    function sweep(){
+        var n = 0;
+        document.querySelectorAll('a[href]').forEach(function(a){
+            if (isExternal(a)) {
+                a.removeAttribute('href');
+                a.style.pointerEvents = 'none';
+                n++;
+            }
+        });
+        return n;
+    }
+    if (!window.__adGuardClick) {
+        window.__adGuardClick = true;
+        sweep();
+        document.addEventListener('click', function(e){
+            var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+            if (a && isExternal(a)) {
+                e.preventDefault();
+                e.stopPropagation();
+            }
+        }, true);
+    }
+    if (!window.__adGuardTimer) {
+        window.__adGuardTimer = setInterval(sweep, 400);
+    }
+    if (!window.__adGuardObserver) {
+        try {
+            window.__adGuardObserver = new MutationObserver(sweep);
+            window.__adGuardObserver.observe(document.documentElement, {childList: true, subtree: true});
+        } catch (e) {}
+    }
+    return 'guard-ok';
+})()
+"""
+
+
+# 找不到 Turnstile iframe 时的兜底：关掉广告覆盖层的指针事件
+_CLEAR_OVERLAY_JS = """
+(function(){
+    var host = location.hostname;
+    var keep = /confirm|renew server|renewal|human verification|turnstile/i;
+    var cleared = [];
+    function isExternal(a){
+        var h = a.getAttribute('href') || '';
+        if (!h) return false;
+        if (h.charAt(0) === '#' || h.indexOf('javascript:') === 0) return false;
+        if (h.indexOf(host) >= 0) return false;
+        return /^https?:/i.test(h) || h.indexOf('//') === 0;
+    }
+    var nodes = document.querySelectorAll('a,div,inset,section,aside');
+    for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!el.parentNode) continue;
+        var cs = getComputedStyle(el);
+        if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+        if (cs.pointerEvents === 'none') continue;
+        if (parseFloat(cs.opacity) === 0) continue;
+        var ext = (el.tagName === 'A') && isExternal(el);
+        var cls = String(el.className || '') + ' ' + String(el.id || '');
+        if (!ext && !/ad|banner|overlay|popup|popunder|sponsor/i.test(cls)) continue;
+        if (keep.test(el.innerText || '')) continue;
+        try {
+            el.style.pointerEvents = 'none';
+            el.style.zIndex = '-1';
+        } catch (e) {}
+        cleared.push(el.tagName + '.' + String(el.className || '').slice(0, 30));
+    }
+    return cleared.slice(0, 8).join(',') || 'none';
+})()
+"""
+
+
+def _install_ad_guard(sb):
+    try:
+        sb.execute_script(_AD_GUARD_JS)
+    except Exception as e:
+        print(f"⚠️ 广告拦截注入失败: {e}")
+
+
 _POINT_CHECK_JS = """
 (function(label){
     var btns = document.querySelectorAll('button');
@@ -576,6 +700,15 @@ _CLICK_AT_POINT_JS = """
     if (!el) return 'no-element';
     var btn = el.closest ? el.closest('button') : null;
     if (!btn) return 'no-button-at-point';
+    // 按钮可能被 <a href="广告"> 包住，click 会冒泡触发导航
+    var cur = btn;
+    for (var i = 0; i < 8 && cur; i++) {
+        if (cur.tagName === 'A') {
+            cur.removeAttribute('href');
+            cur.style.pointerEvents = 'none';
+        }
+        cur = cur.parentElement;
+    }
     btn.click();
     return 'clicked:' + ((btn.innerText || '').trim().slice(0, 30));
 })()"""
@@ -601,6 +734,89 @@ _REMOVE_BLOCKER_JS = """
     } catch (e) {}
     return 'fail';
 })()"""
+
+
+# Turnstile 落点检测：iframe 中心点被谁接收
+_TURNSTILE_POINT_JS = """
+(function(){
+    function visible(el){
+        if (!el) return false;
+        var cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+        var r = el.getBoundingClientRect();
+        return r.width >= 5 && r.height >= 5;
+    }
+    var target = null, kind = '';
+    var frames = document.querySelectorAll('iframe');
+    for (var i = 0; i < frames.length; i++) {
+        var s = (frames[i].src || '').toLowerCase();
+        if (s.indexOf('challenges.cloudflare.com') >= 0 ||
+            s.indexOf('turnstile') >= 0 || s.indexOf('recaptcha') >= 0) {
+            if (visible(frames[i])) { target = frames[i]; kind = 'iframe'; break; }
+        }
+    }
+    if (!target) {
+        var inp = document.querySelector('input[name="cf-turnstile-response"]');
+        if (inp) {
+            var box = inp.closest('form') || inp.parentElement;
+            if (visible(box)) { target = box; kind = 'field-container'; }
+        }
+    }
+    if (!target) return {ok: false, reason: 'no-turnstile'};
+    var r = target.getBoundingClientRect();
+    var cx = Math.round(r.left + r.width / 2);
+    var cy = Math.round(r.top + r.height / 2);
+    var top = document.elementFromPoint(cx, cy);
+    if (!top) return {ok: false, reason: 'nothing-at-point', x: cx, y: cy, kind: kind};
+    if (top === target || target.contains(top)) return {ok: true, x: cx, y: cy, kind: kind};
+    var desc = top.tagName + '.' + String(top.className || '').slice(0, 40);
+    return {ok: false, reason: 'blocked-by:' + desc, x: cx, y: cy, kind: kind};
+})()
+"""
+
+
+# 按落点清理覆盖层：只禁用指针事件、不删节点，并把 Turnstile 抬到最上层
+_UNBLOCK_TURNSTILE_JS = """
+(function(){
+    var x = %d, y = %d;
+    var top = document.elementFromPoint(x, y);
+    if (!top) return 'none';
+
+    var link = null, overlay = null, el = top;
+    for (var i = 0; i < 10 && el && el !== document.body; i++) {
+        if (el.tagName === 'A') link = el;
+        var cs = getComputedStyle(el);
+        if (!overlay && (cs.position === 'fixed' || cs.position === 'absolute')) overlay = el;
+        el = el.parentElement;
+    }
+    var desc = top.tagName + '.' + String(top.className || '').slice(0, 40);
+    if (overlay) {
+        overlay.style.pointerEvents = 'none';
+        overlay.style.zIndex = '-1';
+        desc = 'overlay:' + overlay.tagName + '.' + String(overlay.className || '').slice(0, 30);
+    } else {
+        top.style.pointerEvents = 'none';
+    }
+    if (link) {
+        link.removeAttribute('href');
+        link.style.pointerEvents = 'none';
+    }
+
+    var frames = document.querySelectorAll('iframe');
+    for (var j = 0; j < frames.length; j++) {
+        var s = (frames[j].src || '').toLowerCase();
+        if (s.indexOf('challenges.cloudflare.com') >= 0 ||
+            s.indexOf('turnstile') >= 0 || s.indexOf('recaptcha') >= 0) {
+            frames[j].style.position = 'relative';
+            frames[j].style.zIndex = '2147483646';
+            frames[j].style.pointerEvents = 'auto';
+            frames[j].style.visibility = 'visible';
+            frames[j].style.opacity = '1';
+        }
+    }
+    return 'cleared:' + desc;
+})()
+"""
 
 
 _SWITCH_OVERVIEW_JS = """
@@ -669,6 +885,7 @@ def _ensure_clickable(sb, label: str, tries: int = 20) -> bool:
     missing = 0
     for i in range(tries):
         _close_extra_pages(sb)
+        _install_ad_guard(sb)
         try:
             removed = sb.execute_script(_PURGE_ADS_JS) or 0
         except Exception as e:
@@ -712,6 +929,39 @@ def _server_id() -> str:
     return m.group(1) if m else ""
 
 
+def _normalize_renewal(data):
+    """接口返回 {"success":true,"server":{...}}：摊平一层并统一字段名"""
+    if not isinstance(data, dict):
+        return data
+    src = data.get("server") if isinstance(data.get("server"), dict) else data
+    out = dict(src)
+    # 顶层字段优先，嵌套的 renewal 只补缺
+    for raw_key, norm_key in (
+        ("can_renew", "canRenew"),
+        ("expires_at", "expiresAt"),
+        ("expires", "expiresAt"),
+        ("due_at", "expiresAt"),
+    ):
+        if norm_key not in out and raw_key in out:
+            out[norm_key] = out[raw_key]
+    inner = src.get("renewal")
+    if isinstance(inner, dict):
+        normalized = {}
+        for raw_key, norm_key in (
+            ("can_renew", "canRenew"),
+            ("expires_at", "expiresAt"),
+            ("expires", "expiresAt"),
+            ("due_at", "expiresAt"),
+        ):
+            if norm_key in inner:
+                normalized[norm_key] = inner[norm_key]
+            elif raw_key in inner:
+                normalized[norm_key] = inner[raw_key]
+        for k, v in list(inner.items()) + list(normalized.items()):
+            out.setdefault(k, v)
+    return out
+
+
 def _fetch_renewal(sb):
     """同源 fetch /api/pelican/server 拿 renewal 字段（免鉴权，用于硬校验）"""
     sid = _server_id()
@@ -734,7 +984,7 @@ def _fetch_renewal(sb):
         return None
     print(f"🔎 renewal 原始返回: {raw[3:][:300]}")
     try:
-        return json.loads(raw[3:])
+        return _normalize_renewal(json.loads(raw[3:]))
     except Exception as e:
         print(f"⚠️ 解析 renewal 失败: {e}")
         return None

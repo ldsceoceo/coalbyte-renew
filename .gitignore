@@ -5,3 +5,7 @@ __pycache__/
 AS/
 *.png
 .secrets
+.env
+.local-run/
+downloaded_files/
+run-local.bat
