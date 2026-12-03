@@ -11,10 +11,19 @@ CoalByte 免费服务器自动续期
 import json
 import os
 import re
+import sys
 import time
 import subprocess
+from datetime import datetime
+
 import requests
-from seleniumbase import SB
+
+# Windows 控制台默认 GBK，emoji 会抛 UnicodeEncodeError，统一降级为替换而不是崩
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
 
 # 从环境变量获取账号密码和 TG 配置
 EMAIL        = (os.environ.get("COAL_EMAIL") or os.environ.get("EMAIL") or "").strip()
@@ -926,7 +935,9 @@ def _ensure_clickable(sb, label: str, tries: int = 20) -> bool:
 
 def _server_id() -> str:
     m = re.search(r"[?&]id=([0-9a-zA-Z_-]+)", SERVER_URL or "")
-    return m.group(1) if m else ""
+    if m:
+        return m.group(1)
+    return (os.environ.get("COAL_SERVER_ID") or "").split(",")[0].strip()
 
 
 def _normalize_renewal(data):
@@ -1258,6 +1269,116 @@ def renew_server(sb):
     _check_renew_result(sb, before=before)
 
 
+#  巡检预检（免登录、不开浏览器）
+def _parse_iso(ts):
+    """解析 2026-12-07T04:14:41.110Z 这类时间，返回 UTC 时间戳；失败返回 None"""
+    if not ts:
+        return None
+    s = str(ts).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.now().astimezone().tzinfo).timestamp()
+    return dt.timestamp()
+
+
+def _threshold_seconds() -> float:
+    """续期阈值（小时），环境变量 RENEW_THRESHOLD_HOURS 可调，默认 24"""
+    raw = (os.environ.get("RENEW_THRESHOLD_HOURS") or "").strip()
+    try:
+        hours = float(raw) if raw else 24.0
+    except ValueError:
+        print(f"⚠️ RENEW_THRESHOLD_HOURS={raw!r} 不是数字，回退 24h")
+        hours = 24.0
+    if hours <= 0:
+        print(f"⚠️ RENEW_THRESHOLD_HOURS={hours:g} 非法，回退 24h")
+        hours = 24.0
+    return hours * 3600
+
+
+def probe_renewal():
+    """纯 requests 预检 /api/pelican/server（该接口免登录）。
+    返回 (剩余秒数, 归一化数据)；查不到返回 (None, None)"""
+    sid = _server_id()
+    if not sid:
+        print("⚠️ 未配置 COAL_SERVER_ID，无法预检")
+        return None, None
+    try:
+        resp = requests.get(
+            f"{BASE_URL}/api/pelican/server",
+            params={"id": sid, "email": EMAIL or ""},
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                "Accept": "application/json, text/plain, */*",
+                "X-Requested-With": "XMLHttpRequest",
+            },
+            timeout=25,
+        )
+    except Exception as e:
+        print(f"⚠️ 预检请求失败: {e}")
+        return None, None
+    if resp.status_code != 200:
+        print(f"⚠️ 预检 HTTP {resp.status_code}")
+        return None, None
+    try:
+        data = _normalize_renewal(resp.json())
+    except Exception as e:
+        print(f"⚠️ 预检返回解析失败: {e}")
+        return None, None
+    if not isinstance(data, dict):
+        print("⚠️ 预检返回结构异常")
+        return None, None
+    remain = data.get("remainingSeconds", data.get("remaining_seconds"))
+    try:
+        remain = float(remain)
+    except (TypeError, ValueError):
+        ts = _parse_iso(data.get("expiresAt") or data.get("expires_at"))
+        remain = (ts - time.time()) if ts else None
+    if remain is None:
+        print("⚠️ 预检返回里没有 expiresAt / remainingSeconds")
+        return None, None
+    return remain, data
+
+
+def check_due() -> bool:
+    """巡检闸门：剩余时间大于阈值则返回 False（不续期、不开浏览器、不发通知）"""
+    remain, data = probe_renewal()
+    if remain is None:
+        print("ℹ️ 预检不可用，降级走浏览器续期")
+        return True
+    threshold = _threshold_seconds()
+    hours, thr_h = remain / 3600, threshold / 3600
+    expires = (data or {}).get("expiresAt") or (data or {}).get("expires_at") or "未知"
+    print(
+        f"🔎 预检: 到期 {expires} | 剩余 {hours:.1f}h | "
+        f"阈值 {thr_h:g}h | canRenew={(data or {}).get('canRenew')}"
+    )
+    if remain > threshold:
+        print(f"⏭️ 未到续期窗口（剩余 {hours:.1f}h > {thr_h:g}h），本次跳过：不启动浏览器、不发送通知")
+        return False
+    print(f"⏰ 已进入续期窗口（剩余 {hours:.1f}h ≤ {thr_h:g}h），开始续期")
+    return True
+
+
+def _probe_main() -> int:
+    """--probe：只巡检，不续期。给 GitHub Actions 输出 due=true/false"""
+    due = check_due()
+    line = f"due={'true' if due else 'false'}\n"
+    output = (os.environ.get("GITHUB_OUTPUT") or "").strip()
+    if output:
+        try:
+            with open(output, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception as e:
+            print(f"⚠️ 写 GITHUB_OUTPUT 失败: {e}")
+    print(line.strip())
+    return 0
+
+
 #  脚本执行入口 (可选代理)
 def main():
     print("#" * 25)
@@ -1268,6 +1389,11 @@ def main():
         print("❌ 缺少 COAL_EMAIL / COAL_PASSWORD，无法登录")
         send_tg_message("❌", "登录失败", "缺少账号密码环境变量")
         return
+
+    if not check_due():
+        return
+
+    from seleniumbase import SB
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1081"
@@ -1295,4 +1421,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--probe" in sys.argv:
+        sys.exit(_probe_main())
     main()

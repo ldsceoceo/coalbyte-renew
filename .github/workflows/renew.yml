@@ -10,7 +10,37 @@ permissions:
   actions: write
 
 jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      due: ${{ steps.check.outputs.due }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: 设置 Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: 安装 requests（预检依赖）
+        run: pip install --quiet requests
+
+      - name: 🔎 巡检预检（不开浏览器、不发通知）
+        id: check
+        continue-on-error: true
+        env:
+          COAL_EMAIL: ${{ secrets.COAL_EMAIL }}
+          COAL_SERVER_ID: ${{ secrets.COAL_SERVER_ID }}
+          COAL_SERVER_URL: ${{ vars.COAL_SERVER_URL }}
+          RENEW_THRESHOLD_HOURS: ${{ vars.RENEW_THRESHOLD_HOURS || '24' }}
+        run: python3 -u renew.py --probe
+
   renew-coalbyte:
+    needs: probe
+    # 预检明确判定“未到窗口”才跳过；预检失败/无输出时降级照常续期
+    if: ${{ !cancelled() && needs.probe.outputs.due != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -46,6 +76,7 @@ jobs:
           COAL_PASSWORD: ${{ secrets.COAL_PASSWORD }}
           COAL_SERVER_ID: ${{ secrets.COAL_SERVER_ID }}
           COAL_SERVER_URL: ${{ vars.COAL_SERVER_URL }}
+          RENEW_THRESHOLD_HOURS: ${{ vars.RENEW_THRESHOLD_HOURS || '24' }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 -u renew.py
